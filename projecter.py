@@ -343,7 +343,13 @@ SESS_LOCK = threading.Lock()
 #  * Some live streams number their segments wrongly, so ffmpeg fetches the same ones again and
 #    the TV replays the last few seconds over and over. The proxy numbers segments itself:
 #    a segment ffmpeg has already seen keeps its number and is never fetched twice.
-HLS_PROXY = {}      # id -> {"headers", "seq": {segment: number}, "next", "lock"}
+#  * Segments are downloaded ahead, several at a time. Some servers are slower than real time
+#    on a single connection: fetching one piece after another, ffmpeg falls behind a live
+#    stream, which then skips (and stutters on the TV).
+#  * A live stream that still can't keep up steps down to a lower quality.
+HLS_PROXY = {}      # id -> state of one stream (see hls_input)
+HLS_POOL = ThreadPoolExecutor(8, thread_name_prefix="hls-prefetch")
+HLS_AHEAD = 4       # segments downloaded ahead of the one ffmpeg is reading
 MEDIA_EXTS = {"ts", "aac", "ac3", "eac3", "ec3", "mp3", "mp4", "m4s", "m4a", "m4v", "cmfv", "cmfa",
               "fmp4", "vtt", "webvtt", "mpegts", "mpg", "mpeg"}
 DROP_HEADERS = {"accept-encoding", "range", "host", "connection", "content-length"}
@@ -359,13 +365,20 @@ def hls_input(src):
     pid = src.get("pid")
     if not pid or pid not in HLS_PROXY:
         pid = src["pid"] = uuid.uuid4().hex[:10]
-        HLS_PROXY[pid] = {"headers": {k: v for k, v in src["headers"].items() if k.lower() not in DROP_HEADERS},
-                          "seq": {}, "next": 0, "lock": threading.Lock()}
+        HLS_PROXY[pid] = {
+            "headers": {k: v for k, v in src["headers"].items() if k.lower() not in DROP_HEADERS},
+            "seq": {}, "next": 0, "lock": threading.Lock(),
+            "segs": {},       # our segment number -> (url, duration)
+            "cache": {},      # our segment number -> Future of its bytes
+            "variants": src.get("variants") or [src["url"]],   # best first; [0] is the source URL
+            "level": 0,       # which of them we're actually reading
+            "switched": False, "shift": None, "stalls": deque(maxlen=5)}
     return proxy_url(pid, "p", "m3u8", src["url"])
 
 
-def proxy_url(pid, kind, ext, url):
-    return f"http://127.0.0.1:{PORT}/hlsp/{pid}/{kind}.{ext}?u={urllib.parse.quote(url, safe='')}"
+def proxy_url(pid, kind, ext, url, n=None):
+    q = f"?u={urllib.parse.quote(url, safe='')}" + (f"&n={n}" if n is not None else "")
+    return f"http://127.0.0.1:{PORT}/hlsp/{pid}/{kind}.{ext}{q}"
 
 
 def media_ext(url, default):
@@ -377,7 +390,9 @@ def rewrite_playlist(pid, url, text):
     """Point every link in an HLS playlist back at the proxy (see above)."""
     st = HLS_PROXY[pid]
     master = "#EXT-X-STREAM-INF" in text
-    out, segs = [], []
+    ranged = "#EXT-X-BYTERANGE" in text      # one file, read in pieces: no prefetching
+    live = not master and "#EXT-X-ENDLIST" not in text
+    out, segs, dur = [], [], 0.0
 
     def attr_uri(line, kind, ext):
         return re.sub(r'URI="([^"]*)"', lambda m: 'URI="%s"' % proxy_url(
@@ -388,7 +403,12 @@ def rewrite_playlist(pid, url, text):
         if not line:
             continue
         if line.startswith("#"):
-            if line.startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")):
+            if line.startswith("#EXTINF:"):
+                try:
+                    dur = float(line[8:].split(",")[0])
+                except ValueError:
+                    dur = 0.0
+            elif line.startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")):
                 line = attr_uri(line, "r", "key")
             elif line.startswith("#EXT-X-MAP"):
                 line = attr_uri(line, "r", None)
@@ -398,28 +418,97 @@ def rewrite_playlist(pid, url, text):
         elif master:
             out.append(proxy_url(pid, "p", "m3u8", urllib.parse.urljoin(url, line)))
         else:
-            segs.append((len(out), urllib.parse.urljoin(url, line)))
+            segs.append((len(out), urllib.parse.urljoin(url, line), dur or 2.0))
             out.append(None)
-    for i, u in segs:
-        out[i] = proxy_url(pid, "s", media_ext(u, "ts"), u)
-    if master or not segs or "#EXT-X-ENDLIST" in text:
+    if master or not segs:
         return "\n".join(out) + "\n"
-    # Live: number the segments ourselves. Identify them by path (the query part often carries
-    # a token that changes on every reload), unless the paths don't tell them apart.
-    paths = [urllib.parse.urlparse(u).path for _, u in segs]
-    keys = paths if len(set(paths)) == len(paths) else [u for _, u in segs]
-    with st["lock"]:
-        known = st["seq"]
-        base = next((known[k] - i for i, k in enumerate(keys) if k in known), st["next"])
-        for i, k in enumerate(keys):
-            known.setdefault(k, base + i)
-        st["next"] = max(st["next"], base + len(keys))
-        if len(known) > 5000:
-            for k in sorted(known, key=known.get)[:2500]:
-                del known[k]
-    out = [x for x in out if not x.startswith("#EXT-X-MEDIA-SEQUENCE")]
-    out.insert(1, f"#EXT-X-MEDIA-SEQUENCE:{base}")
+    base = 0
+    if live:
+        # Number the segments ourselves. Identify them by path (the query part often carries
+        # a token that changes on every reload), unless the paths don't tell them apart.
+        paths = [urllib.parse.urlparse(u).path for _, u, _ in segs]
+        keys = paths if len(set(paths)) == len(paths) else [u for _, u, _ in segs]
+        m = re.search(r"#EXT-X-MEDIA-SEQUENCE:\s*(\d+)", text)
+        up = int(m.group(1)) if m else None
+        with st["lock"]:
+            known = st["seq"]
+            if st["switched"] and up is not None and st["shift"] is not None:
+                # just moved to another quality: its segments line up with the old ones by
+                # their sequence numbers, so carry on from where ffmpeg is
+                for i, k in enumerate(keys):
+                    known.setdefault(k, up + i + st["shift"])
+            st["switched"] = False
+            base = next((known[k] - i for i, k in enumerate(keys) if k in known), st["next"])
+            for i, k in enumerate(keys):
+                known.setdefault(k, base + i)
+            st["next"] = max(st["next"], base + len(keys))
+            if up is not None:
+                st["shift"] = base - up
+            if len(known) > 5000:
+                for k in sorted(known, key=known.get)[:2500]:
+                    del known[k]
+    for j, (i, u, d) in enumerate(segs):
+        n = None if ranged else base + j
+        if n is not None:
+            st["segs"][n] = (u, d)
+        out[i] = proxy_url(pid, "s", media_ext(u, "ts"), u, n)
+    if live:
+        out = [x for x in out if not x.startswith("#EXT-X-MEDIA-SEQUENCE")]
+        out.insert(1, f"#EXT-X-MEDIA-SEQUENCE:{base}")
+    if len(st["segs"]) > 20000:
+        for n in sorted(st["segs"])[:10000]:
+            del st["segs"][n]
     return "\n".join(out) + "\n"
+
+
+def fetch_segment(headers, url):
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return strip_disguise(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404, 410) or attempt == 2:
+                raise
+        except Exception:
+            if attempt == 2:
+                raise
+        time.sleep(0.5)
+
+
+def hls_segment(pid, n, url):
+    """Bytes of segment n, from the prefetch cache; starts downloading the next few."""
+    st = HLS_PROXY[pid]
+    with st["lock"]:
+        cache = st["cache"]
+        for old in [k for k in cache if k < n - 2 or k > n + 50]:
+            cache.pop(old).cancel()
+        if n not in cache:
+            cache[n] = HLS_POOL.submit(fetch_segment, st["headers"], url)
+        for k in range(n + 1, n + 1 + HLS_AHEAD):
+            if k not in cache and k in st["segs"]:
+                cache[k] = HLS_POOL.submit(fetch_segment, st["headers"], st["segs"][k][0])
+        fut = cache[n]
+    t0 = time.time()
+    try:
+        return fut.result(timeout=60)
+    finally:
+        hls_watch_speed(pid, n, time.time() - t0)
+
+
+def hls_watch_speed(pid, n, waited):
+    """A live stream whose segments keep arriving late can't be played at this quality from
+    this server: step down to the next lower one."""
+    st = HLS_PROXY[pid]
+    if not st.get("live") or len(st["variants"]) < 2 or st["level"] >= len(st["variants"]) - 1:
+        return
+    d = st["segs"].get(n, (None, 2.0))[1]
+    st["stalls"].append(waited > max(3.0, 1.5 * d))
+    if sum(st["stalls"]) >= 3:
+        st["level"] += 1
+        st["switched"] = True
+        st["stalls"].clear()
+        log(f"stream too slow from its server: switching to a lower quality ({st['level'] + 1}/{len(st['variants'])})")
 
 
 def strip_disguise(data):
@@ -518,7 +607,10 @@ class Session:
                 # through the HLS proxy, which adds the headers itself
                 cmd += ["-extension_picky", "0", "-seg_max_retry", "3"]
                 if self.media["is_live"]:
-                    cmd += ["-live_start_index", "-2", "-max_reload", "1000"]
+                    # -copyts: when the stream skips ahead (the server lost segments), ffmpeg's
+                    # own "fix" for the jump shifts the sound but not the picture; the sound then
+                    # drifts further behind each time and the TV goes silent and stutters.
+                    cmd += ["-live_start_index", "-2", "-max_reload", "1000", "-copyts", "-start_at_zero"]
                 cmd += seek + ["-i", hls_input(s)]
                 continue
             hdr = "".join(f"{k}: {v}\r\n" for k, v in s["headers"].items())
@@ -1841,6 +1933,7 @@ def media_from_stream(url, headers, page):
         if "#EXTM3U" not in txt:
             raise RuntimeError("not an HLS playlist")
         video_url, audio_url, height, codecs, subs = url, None, None, "", []
+        master_txt = txt
         if "#EXT-X-STREAM-INF" in txt:
             # A master playlist: pick the best quality up to 1080p (H.264 preferred) ourselves.
             lines = txt.splitlines()
@@ -1868,7 +1961,11 @@ def media_from_stream(url, headers, page):
                                      int(a.get("BANDWIDTH", 0) or 0), h, a, urllib.parse.urljoin(url, uri)))
             if not variants:
                 raise RuntimeError("empty HLS playlist")
-            _, _, _, height, a, video_url = max(variants, key=lambda v: v[:3])
+            best = max(variants, key=lambda v: v[:3])
+            _, _, _, height, a, video_url = best
+            # lower qualities to fall back on if the server can't keep up (same codec family)
+            lower = [video_url] + [v[5] for v in sorted(variants, key=lambda v: -v[2])
+                                   if v[:2] == best[:2] and v[2] < best[2] and v[5] != video_url]
             audio_url = audio.get(a.get("AUDIO"))
             codecs = a.get("CODECS", "")
             txt = http_get(video_url, headers=headers, timeout=10).decode("utf-8", "replace")
@@ -1876,6 +1973,8 @@ def media_from_stream(url, headers, page):
         vcodec = "avc1" if "avc1" in codecs else ("hevc" if re.search(r"hvc1|hev1", codecs) else "")
         sources = [{"url": video_url, "headers": headers, "protocol": "m3u8", "vcodec": vcodec,
                     "acodec": "" if audio_url else ("mp4a" if "mp4a" in codecs else "")}]
+        if "#EXT-X-STREAM-INF" in master_txt:
+            sources[0]["variants"] = lower
         if audio_url:
             sources.append({"url": audio_url, "headers": headers, "protocol": "m3u8",
                             "vcodec": "none", "acodec": "mp4a" if "mp4a" in codecs else ""})
@@ -2140,28 +2239,41 @@ class Handler(BaseHTTPRequestHandler):
         # ffmpeg on this laptop only: it must not become an open proxy for the network
         if self.client_address[0] not in LOOPBACK or not re.match(r"https?://", url):
             return self.not_found()
-        kind = name[:1]
+        st, kind = HLS_PROXY[pid], name[:1]
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        n = q.get("n", [None])[0]
+        rng = self.headers.get("Range")
+        if rng and re.fullmatch(r"bytes=0-\s*", rng):
+            rng = None    # ffmpeg asks for "the whole file" this way
+        code, extra = 200, {}
         try:
-            req = urllib.request.Request(url, headers=HLS_PROXY[pid]["headers"])
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data, final = r.read(), r.geturl()
+            if kind == "s" and n is not None and not rng:
+                data = hls_segment(pid, int(n), url)
+            else:
+                if kind == "p" and url == st["variants"][0] and st["level"]:
+                    url = st["variants"][st["level"]]   # reading a lower quality (too slow)
+                hdrs = dict(st["headers"], **({"Range": rng} if rng and kind != "p" else {}))
+                with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=20) as r:
+                    data, final, code = r.read(), r.geturl(), r.status
+                    if r.headers.get("Content-Range"):
+                        extra["Content-Range"] = r.headers["Content-Range"]
+                if kind == "p":
+                    text = data.decode("utf-8", "replace").lstrip("﻿")
+                    if "#EXTM3U" in text:
+                        data = rewrite_playlist(pid, final, text).encode()
+                elif kind == "s" and not rng:
+                    data = strip_disguise(data)
         except urllib.error.HTTPError as e:
             code, data = e.code, b""
         except Exception as e:
             log(f"hls proxy: {str(e)[:100]}")
             code, data = 502, b""
-        else:
-            code = 200
-            if kind == "p":
-                text = data.decode("utf-8", "replace").lstrip("\ufeff")
-                if "#EXTM3U" in text:
-                    data = rewrite_playlist(pid, final, text).encode()
-            elif kind == "s":
-                data = strip_disguise(data)
         self.send_response(code)
         self.send_header("Content-Type", {"p": "application/vnd.apple.mpegurl"}.get(kind, "application/octet-stream"))
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
+        for k, v in extra.items():
+            self.send_header(k, v)
         self.end_headers()
         if not head:
             self.wfile.write(data)
