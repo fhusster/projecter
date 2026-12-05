@@ -58,10 +58,10 @@ FILE_FLAGS = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=0170000000000000000000
 LIVE_FLAGS = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 LIVE_MAX_LAG = 12           # seconds a TV may trail a live broadcast before we skip it ahead
 
+# The highest resolution offered, 4K included (anything the TV can't decode is shrunk to 1080p
+# while casting). SDR over HDR: HDR colours look washed out once converted for these TVs.
 FORMAT = (
-    "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/"
-    "b[vcodec^=avc1][height<=1080]/"
-    "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
+    "bv*[dynamic_range=SDR]+ba/b[dynamic_range=SDR]/bv*+ba/b"
 )
 YT_ID = re.compile(r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([\w-]{11})")
 
@@ -222,7 +222,8 @@ def resolve(url):
     if hit and time.time() - hit[0] < 3000:  # stream URLs expire after a few hours
         return hit[1]
     try:
-        with yt_dlp.YoutubeDL(ydl_opts(format=FORMAT)) as y:
+        # resolution first, then frame rate; at equal quality prefer what TVs play as-is
+        with yt_dlp.YoutubeDL(ydl_opts(format=FORMAT, format_sort=["res", "fps", "vcodec:h264", "acodec:aac"])) as y:
             info = y.extract_info(url, download=False)
         if info.get("_type") == "playlist":
             entries = [e for e in (info.get("entries") or []) if e]
@@ -1937,7 +1938,8 @@ def media_from_stream(url, headers, page):
         video_url, audio_url, height, codecs, subs = url, None, None, "", []
         master_txt = txt
         if "#EXT-X-STREAM-INF" in txt:
-            # A master playlist: pick the best quality up to 1080p (H.264 preferred) ourselves.
+            # A master playlist: pick the highest resolution ourselves (4K included; H.264 preferred
+            # at equal resolution, since TVs play it without converting).
             lines = txt.splitlines()
             audio = {}
             for ln in lines:
@@ -1963,12 +1965,12 @@ def media_from_stream(url, headers, page):
                                      int(a.get("BANDWIDTH", 0) or 0), h, a, urllib.parse.urljoin(url, uri)))
             if not variants:
                 raise RuntimeError("empty HLS playlist")
-            rank = lambda v: (v[0], v[1], v[3], v[2])   # <=1080p, H.264, resolution, bitrate
+            rank = lambda v: (v[3], v[1], v[2])   # resolution, H.264, bitrate
             best = max(variants, key=rank)
             _, _, _, height, a, video_url = best
             # lower qualities to fall back on if the server can't keep up (same codec family)
             lower = [video_url] + [v[5] for v in sorted(variants, key=rank, reverse=True)
-                                   if v[:2] == best[:2] and rank(v) < rank(best) and v[5] != video_url]
+                                   if v[1] == best[1] and rank(v) < rank(best) and v[5] != video_url]
             audio_url = audio.get(a.get("AUDIO"))
             codecs = a.get("CODECS", "")
             txt = http_get(video_url, headers=headers, timeout=10).decode("utf-8", "replace")
