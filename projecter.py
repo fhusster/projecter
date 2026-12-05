@@ -56,6 +56,7 @@ NULLS = NULL_PACKET * 348
 FILE_FLAGS = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 # "Live" mode: an endless stream (live broadcasts).
 LIVE_FLAGS = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+LIVE_MAX_LAG = 12           # seconds a TV may trail a live broadcast before we skip it ahead
 
 FORMAT = (
     "bv*[vcodec^=avc1][height<=1080][fps<=30]+ba[acodec^=mp4a]/"
@@ -333,6 +334,107 @@ SESSIONS = {}
 SESS_LOCK = threading.Lock()
 
 
+# ---- HLS proxy
+# ffmpeg and ffprobe read HLS streams through Projecter (/hlsp/...) instead of directly:
+#  * Many sites serve segments from URLs with no extension or a fake one (.jpg, .png, .js,
+#    .html...). Recent ffmpeg refuses those ("Invalid data found when processing input").
+#    The proxy gives every segment a normal name.
+#  * Segments disguised as images (a picture header in front of the video) get the junk cut off.
+#  * Some live streams number their segments wrongly, so ffmpeg fetches the same ones again and
+#    the TV replays the last few seconds over and over. The proxy numbers segments itself:
+#    a segment ffmpeg has already seen keeps its number and is never fetched twice.
+HLS_PROXY = {}      # id -> {"headers", "seq": {segment: number}, "next", "lock"}
+MEDIA_EXTS = {"ts", "aac", "ac3", "eac3", "ec3", "mp3", "mp4", "m4s", "m4a", "m4v", "cmfv", "cmfa",
+              "fmp4", "vtt", "webvtt", "mpegts", "mpg", "mpeg"}
+DROP_HEADERS = {"accept-encoding", "range", "host", "connection", "content-length"}
+LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def is_hls(src):
+    return src["protocol"].startswith("m3u8") and ".mpd" not in src["url"].lower()
+
+
+def hls_input(src):
+    """The URL ffmpeg/ffprobe should open for an HLS source: Projecter's proxy of it."""
+    pid = src.get("pid")
+    if not pid or pid not in HLS_PROXY:
+        pid = src["pid"] = uuid.uuid4().hex[:10]
+        HLS_PROXY[pid] = {"headers": {k: v for k, v in src["headers"].items() if k.lower() not in DROP_HEADERS},
+                          "seq": {}, "next": 0, "lock": threading.Lock()}
+    return proxy_url(pid, "p", "m3u8", src["url"])
+
+
+def proxy_url(pid, kind, ext, url):
+    return f"http://127.0.0.1:{PORT}/hlsp/{pid}/{kind}.{ext}?u={urllib.parse.quote(url, safe='')}"
+
+
+def media_ext(url, default):
+    ext = urllib.parse.urlparse(url).path.rpartition("/")[2].rpartition(".")[2].lower()
+    return ext if ext in MEDIA_EXTS else default
+
+
+def rewrite_playlist(pid, url, text):
+    """Point every link in an HLS playlist back at the proxy (see above)."""
+    st = HLS_PROXY[pid]
+    master = "#EXT-X-STREAM-INF" in text
+    out, segs = [], []
+
+    def attr_uri(line, kind, ext):
+        return re.sub(r'URI="([^"]*)"', lambda m: 'URI="%s"' % proxy_url(
+            pid, kind, ext or media_ext(m.group(1), "mp4"), urllib.parse.urljoin(url, m.group(1))), line)
+
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            if line.startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")):
+                line = attr_uri(line, "r", "key")
+            elif line.startswith("#EXT-X-MAP"):
+                line = attr_uri(line, "r", None)
+            elif line.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF")):
+                line = attr_uri(line, "p", "m3u8")
+            out.append(line)
+        elif master:
+            out.append(proxy_url(pid, "p", "m3u8", urllib.parse.urljoin(url, line)))
+        else:
+            segs.append((len(out), urllib.parse.urljoin(url, line)))
+            out.append(None)
+    for i, u in segs:
+        out[i] = proxy_url(pid, "s", media_ext(u, "ts"), u)
+    if master or not segs or "#EXT-X-ENDLIST" in text:
+        return "\n".join(out) + "\n"
+    # Live: number the segments ourselves. Identify them by path (the query part often carries
+    # a token that changes on every reload), unless the paths don't tell them apart.
+    paths = [urllib.parse.urlparse(u).path for _, u in segs]
+    keys = paths if len(set(paths)) == len(paths) else [u for _, u in segs]
+    with st["lock"]:
+        known = st["seq"]
+        base = next((known[k] - i for i, k in enumerate(keys) if k in known), st["next"])
+        for i, k in enumerate(keys):
+            known.setdefault(k, base + i)
+        st["next"] = max(st["next"], base + len(keys))
+        if len(known) > 5000:
+            for k in sorted(known, key=known.get)[:2500]:
+                del known[k]
+    out = [x for x in out if not x.startswith("#EXT-X-MEDIA-SEQUENCE")]
+    out.insert(1, f"#EXT-X-MEDIA-SEQUENCE:{base}")
+    return "\n".join(out) + "\n"
+
+
+def strip_disguise(data):
+    """Cut off whatever sits in front of an MPEG-TS segment (e.g. a fake PNG/JPEG header)."""
+    if data[:1] == b"\x47" or data[4:8] in (b"ftyp", b"styp", b"moof", b"sidx", b"moov"):
+        return data
+    o = data.find(b"\x47")
+    while 0 <= o < min(len(data), 1 << 20):
+        checks = [o + 188 * j for j in range(1, 8) if o + 188 * j < len(data)]
+        if len(checks) >= 3 and all(data[c] == 0x47 for c in checks):
+            return data[o:]
+        o = data.find(b"\x47", o + 1)
+    return data
+
+
 class Session:
     def __init__(self, media):
         self.id = uuid.uuid4().hex[:8]
@@ -411,6 +513,13 @@ class Session:
         for i, s in enumerate(srcs):
             if s.get("proxy"):
                 cmd += seek + ["-i", f"http://127.0.0.1:{PORT}/src/{self.id}/{i}"]
+                continue
+            if is_hls(s):
+                # through the HLS proxy, which adds the headers itself
+                cmd += ["-extension_picky", "0", "-seg_max_retry", "3"]
+                if self.media["is_live"]:
+                    cmd += ["-live_start_index", "-2", "-max_reload", "1000"]
+                cmd += seek + ["-i", hls_input(s)]
                 continue
             hdr = "".join(f"{k}: {v}\r\n" for k, v in s["headers"].items())
             if hdr:
@@ -588,6 +697,34 @@ class Session:
             wfile.write(NULLS[:n])
             sent += n
 
+    def pump_live(self, wfile, k):
+        """Send a live stream from segment k, following the recording segment by segment.
+        If the TV falls behind (it stalled or buffered), jump to the newest segment so it
+        stays in sync with the broadcast instead of drifting further back."""
+        i = k
+        with open(self.ts, "rb") as f:
+            while not self.closed:
+                segs = self.segs
+                if i < len(segs):
+                    if segs[-1][0] + segs[-1][1] - segs[i][0] > LIVE_MAX_LAG:
+                        log(f"session {self.id}: TV fell behind the live stream, catching up")
+                        i = max(i, len(segs) - 2)
+                    _, _, off, ln = segs[i]
+                    f.seek(off)
+                    left = ln
+                    while left > 0:
+                        chunk = f.read(min(65536, left))
+                        if not chunk:
+                            break
+                        wfile.write(chunk)
+                        left -= len(chunk)
+                    i += 1
+                elif self.done:
+                    return
+                else:
+                    with self.cond:
+                        self.cond.wait(0.5)
+
     def close(self):
         self.closed = True
         if self.proc and self.proc.poll() is None:
@@ -622,11 +759,15 @@ def probe_sources(media):
             continue
         s["probed"] = True
         cmd = ["ffprobe", "-v", "error"]
-        hdr = "".join(f"{k}: {v}\r\n" for k, v in s["headers"].items())
-        if hdr:
-            cmd += ["-headers", hdr]
+        if is_hls(s):
+            cmd += ["-extension_picky", "0", "-i", hls_input(s)]
+        else:
+            hdr = "".join(f"{k}: {v}\r\n" for k, v in s["headers"].items())
+            if hdr:
+                cmd += ["-headers", hdr]
+            cmd += ["-i", s["url"]]
         cmd += ["-show_entries", "stream=codec_type,codec_name,profile,level,pix_fmt,width,height",
-                "-of", "json", s["url"]]
+                "-of", "json"]
         try:
             out = subprocess.run(cmd, capture_output=True, text=True, timeout=25, creationflags=NO_WINDOW)
             streams = json.loads(out.stdout or "{}").get("streams") or []
@@ -805,6 +946,8 @@ def get_session(media, start=0.0):
         for s in SESSIONS.values():
             if session_key(s.media) != session_key(media) or s.closed or s.error:
                 continue
+            if media["is_live"] and s.done:
+                continue   # its recording stopped: replaying it would show old footage
             # a re-encode must already cover `start`, or be close to reaching it
             if transcode and not (s.base <= start + 0.5 and start - max(s.cached_until(), s.base) < 45):
                 continue
@@ -1091,8 +1234,7 @@ class DlnaDevice(Device):
 
     def pause(self):
         if self.mode == "live":
-            # The TV can't pause a live stream, but we keep recording it: stop the TV and
-            # resume from this exact spot later (time-shift).
+            # The TV can't pause a live stream: stop it, and resume at the live edge later.
             rel = hms_to_s(tag(self.avt("GetPositionInfo", timeout=3), "RelTime"))
             self.avt("Stop")
             self.paused_at = self.offset + rel
@@ -1101,7 +1243,7 @@ class DlnaDevice(Device):
 
     def play(self):
         if self.paused_at is not None:
-            self.cast(self.media, start=self.paused_at)
+            self.cast(self.media)   # start=0: a live stream starts at its newest moment
         else:
             self.avt("Play", Speed=1)
 
@@ -1394,11 +1536,18 @@ class RokuDevice(Device):
         if self.player_xml().get("state") == "play":
             self.key("Play")
 
+    def live_here(self):
+        return bool(self.media and self.media.get("is_live") and self.mode in ("hls", "channel"))
+
     def play(self):
         if self.player_xml().get("state") in ("pause", "stop"):
+            if self.live_here():
+                return self.cast(self.media)   # resume a live stream at its newest moment
             self.key("Play")
 
     def toggle(self):
+        if self.live_here() and self.player_xml().get("state") in ("pause", "stop"):
+            return self.cast(self.media)
         self.key("Play")
 
     def seek(self, t):
@@ -1670,11 +1819,24 @@ def hls_attrs(line):
     return {k: v.strip('"') for k, v in re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', line.partition(":")[2])}
 
 
+def looks_like_hls(url, headers):
+    """Some sites serve their HLS playlists from URLs that don't say so (.txt, .jpg, no extension)."""
+    if re.search(r"\.(mp4|webm|mkv|mov|ts)(\?|$)", url, re.I):
+        return False
+    try:
+        req = urllib.request.Request(url, headers=dict(headers, Range="bytes=0-1023"))
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return b"#EXTM3U" in r.read(1024).lstrip(b"\xef\xbb\xbf \r\n\t")[:16]
+    except Exception:
+        return False
+
+
 def media_from_stream(url, headers, page):
     """Build a playable item from a raw stream URL (.m3u8 / .mpd / .mp4) seen in the browser."""
     host = urllib.parse.urlparse(page or url).netloc.replace("www.", "")
     base = {"key": url, "title": host, "thumb": None, "site": host, "youtube_id": None, "quality": ""}
-    if re.search(r"\.m3u8(\?|$)|/manifest|mpegurl", url, re.I) and ".mpd" not in url.lower():
+    if ".mpd" not in url.lower() and (re.search(r"\.m3u8(\?|$)|/manifest|mpegurl", url, re.I)
+                                      or looks_like_hls(url, headers)):
         txt = http_get(url, headers=headers, timeout=10).decode("utf-8", "replace")
         if "#EXTM3U" not in txt:
             raise RuntimeError("not an HLS playlist")
@@ -1894,6 +2056,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.serve_segment(s, int(parts[3].split(".")[0]), head)
                 else:
                     self.serve_playlist(s, int(q.get("from", ["0"])[0]), head)
+            elif parts[0] == "hlsp" and len(parts) >= 3 and parts[1] in HLS_PROXY:
+                self.serve_hls_proxy(parts[1], parts[2], q.get("u", [""])[0], head)
             else:
                 self.not_found()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -1971,6 +2135,37 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 
+    # ---- HLS proxy for ffmpeg (see rewrite_playlist)
+    def serve_hls_proxy(self, pid, name, url, head):
+        # ffmpeg on this laptop only: it must not become an open proxy for the network
+        if self.client_address[0] not in LOOPBACK or not re.match(r"https?://", url):
+            return self.not_found()
+        kind = name[:1]
+        try:
+            req = urllib.request.Request(url, headers=HLS_PROXY[pid]["headers"])
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data, final = r.read(), r.geturl()
+        except urllib.error.HTTPError as e:
+            code, data = e.code, b""
+        except Exception as e:
+            log(f"hls proxy: {str(e)[:100]}")
+            code, data = 502, b""
+        else:
+            code = 200
+            if kind == "p":
+                text = data.decode("utf-8", "replace").lstrip("\ufeff")
+                if "#EXTM3U" in text:
+                    data = rewrite_playlist(pid, final, text).encode()
+            elif kind == "s":
+                data = strip_disguise(data)
+        self.send_response(code)
+        self.send_header("Content-Type", {"p": "application/vnd.apple.mpegurl"}.get(kind, "application/octet-stream"))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
     # ---- DLNA
     def dlna_headers(self, flags):
         self.send_header("Content-Type", "video/mpeg")
@@ -2022,21 +2217,28 @@ class Handler(BaseHTTPRequestHandler):
         self.dlna_headers(LIVE_FLAGS)
         self.end_headers()
         if not head:
-            s.pump(self.wfile, s.segs[min(k, len(s.segs) - 1)][2] if s.segs else 0)
+            s.pump_live(self.wfile, min(k, len(s.segs) - 1) if s.segs else 0)
 
     # ---- Roku (HLS)
     def serve_playlist(self, s, k, head):
         segs = s.segs
         if not segs:
             return self.not_found()
-        lines = ["#EXTM3U", "#EXT-X-VERSION:3",
-                 f"#EXT-X-TARGETDURATION:{int(max(x[1] for x in segs)) + 1}",
-                 "#EXT-X-MEDIA-SEQUENCE:0"]
-        # Live streams are announced as a growing recording (EVENT): Roku's player refuses to
-        # pause anything marked live, but happily pauses a recording we keep extending.
-        lines.append("#EXT-X-PLAYLIST-TYPE:" + ("VOD" if s.done else "EVENT"))
-        lines.append("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES")
-        for i in range(min(k, len(segs) - 1), len(segs)):
+        target = int(max(x[1] for x in segs)) + 1
+        lines = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{target}"]
+        if s.media["is_live"] and not s.done:
+            # A real live playlist holding only the newest few segments: the Roku plays at the
+            # live edge, and if it falls behind, the old segments are gone and it jumps forward.
+            first, tot = len(segs), 0.0
+            while first > 0 and (len(segs) - first < 4 or tot < 3 * target):
+                first -= 1
+                tot += segs[first][1]
+            lines.append(f"#EXT-X-MEDIA-SEQUENCE:{first}")
+        else:
+            first = min(k, len(segs) - 1)
+            lines += ["#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:" + ("VOD" if s.done else "EVENT"),
+                      "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES"]
+        for i in range(first, len(segs)):
             lines += [f"#EXTINF:{segs[i][1]:.3f},", f"seg/{i}.ts"]
         if s.done:
             lines.append("#EXT-X-ENDLIST")
