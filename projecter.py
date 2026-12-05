@@ -59,7 +59,6 @@ LIVE_FLAGS = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=0170000000000000000000
 LIVE_MAX_LAG = 12           # seconds a TV may trail a live broadcast before we skip it ahead
 
 FORMAT = (
-    "bv*[vcodec^=avc1][height<=1080][fps<=30]+ba[acodec^=mp4a]/"
     "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/"
     "b[vcodec^=avc1][height<=1080]/"
     "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
@@ -554,6 +553,7 @@ class Session:
             if self.proc:
                 return
             for s in self.media["sources"]:
+                s.pop("pid", None)   # fresh HLS proxy state: back to the best quality
                 if s["protocol"] in ("http", "https"):
                     s["size"] = probe_size(s["url"], s["headers"])
                     s["proxy"] = bool(s["size"])
@@ -1867,7 +1867,9 @@ def resolve_request(data):
             if not candidates:
                 raise
     errors, fallback = [], None
-    for c in candidates[:8]:
+    for c in candidates[:30]:
+        if fallback and not re.search(r"\.m3u8|mpegurl|/manifest", c["url"], re.I):
+            continue   # already have the page's HLS stream: don't settle for an ad or preview file
         try:
             media = media_from_stream(c["url"], c.get("headers") or {}, page)
         except Exception as e:
@@ -1961,11 +1963,12 @@ def media_from_stream(url, headers, page):
                                      int(a.get("BANDWIDTH", 0) or 0), h, a, urllib.parse.urljoin(url, uri)))
             if not variants:
                 raise RuntimeError("empty HLS playlist")
-            best = max(variants, key=lambda v: v[:3])
+            rank = lambda v: (v[0], v[1], v[3], v[2])   # <=1080p, H.264, resolution, bitrate
+            best = max(variants, key=rank)
             _, _, _, height, a, video_url = best
             # lower qualities to fall back on if the server can't keep up (same codec family)
-            lower = [video_url] + [v[5] for v in sorted(variants, key=lambda v: -v[2])
-                                   if v[:2] == best[:2] and v[2] < best[2] and v[5] != video_url]
+            lower = [video_url] + [v[5] for v in sorted(variants, key=rank, reverse=True)
+                                   if v[:2] == best[:2] and rank(v) < rank(best) and v[5] != video_url]
             audio_url = audio.get(a.get("AUDIO"))
             codecs = a.get("CODECS", "")
             txt = http_get(video_url, headers=headers, timeout=10).decode("utf-8", "replace")
