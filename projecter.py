@@ -547,6 +547,15 @@ class Session:
         self.sub_error = None
         self.vbitrate = None      # set when re-encoding: makes the final size predictable
         self.base = 0.0           # where in the video this session starts (only >0 when re-encoding)
+        # The stream the TV reads can be made of several encodes back to back: changing the
+        # subtitles re-encodes from just past what the TV already has (see restyle). Each part
+        # covers bytes [start, next part's start) of the stream.
+        self.parts = [{"start": 0, "ts": self.ts, "m3u8": self.m3u8, "t0": None}]
+        self.kept = []            # segments of the earlier parts
+        self.swap = threading.Lock()
+        self.watching = False
+        self.reading = {}         # pump -> stream position sent so far
+        self.last_sent = 0
 
     # ---- remuxing
     def start(self):
@@ -564,16 +573,20 @@ class Session:
                 except Exception as e:
                     self.sub_error = f"Subtitles couldn't be loaded ({str(e)[:80]}), playing without them."
                     log(self.sub_error)
+            self.parts[0]["t0"] = self.base
             cmd = self.ffmpeg_cmd()
             self.errfile = open(os.path.join(self.dir, "ffmpeg.log"), "wb")
             self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, cwd=self.dir,
                                          stderr=self.errfile, creationflags=NO_WINDOW)
+            self.watching = True
             threading.Thread(target=self._watch, daemon=True).start()
             log(f"session {self.id}: {self.media['title'][:60]}")
 
-    def prepare_subtitles(self):
-        """Load the chosen track, apply the timing slider, and save it as final.srt."""
-        raw = fetch_subtitle(self.media["subtitles"][self.media["sub"]], self.dir)
+    def prepare_subtitles(self, media=None, start=None, name="final.srt"):
+        """Load the chosen track, apply the timing slider, and save it (as final.srt)."""
+        media = media or self.media
+        start = self.base if start is None else start
+        raw = fetch_subtitle(media["subtitles"][media["sub"]], self.dir)
         if raw.endswith(".ass"):
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", raw, "conv.srt"],
                            cwd=self.dir, capture_output=True, timeout=30, creationflags=NO_WINDOW, check=True)
@@ -582,9 +595,9 @@ class Session:
             cues = parse_cues(f.read())
         if not cues:
             raise RuntimeError("no subtitle lines found in it")
-        style = dict(SUB_STYLE, **(self.media.get("sub_style") or {}))
-        # The video starts at self.base (we encode from where you're watching), so shift too.
-        shift = float(style["delay"]) - self.base
+        style = dict(SUB_STYLE, **(media.get("sub_style") or {}))
+        # The encode starts at `start` (where you're watching), so shift too.
+        shift = float(style["delay"]) - start
         out, n = [], 0
         for a, b, text in cues:
             a, b = a + shift, b + shift
@@ -592,14 +605,15 @@ class Session:
                 continue
             n += 1
             out.append(f"{n}\n{srt_time(a)} --> {srt_time(b)}\n{text}\n")
-        with open(os.path.join(self.dir, "final.srt"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
             f.write("\n".join(out) or "1\n00:00:00,000 --> 00:00:00,001\n \n")
-        return "final.srt"
+        return name
 
-    def ffmpeg_cmd(self):
+    def ffmpeg_cmd(self, start=None, ts=None, m3u8=None):
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
         srcs = self.media["sources"]
-        seek = ["-ss", f"{self.base:.3f}"] if self.base else []
+        start = self.base if start is None else start
+        seek = ["-ss", f"{start:.3f}"] if start else []
         for i, s in enumerate(srcs):
             if s.get("proxy"):
                 cmd += seek + ["-i", f"http://127.0.0.1:{PORT}/src/{self.id}/{i}"]
@@ -648,20 +662,26 @@ class Session:
                 cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
             else:
                 cmd += ["-c:a", "copy"]
+        if start != self.base:
+            # a later part: its timestamps carry on from the earlier ones. +0.1s: the encoder's
+            # first frames are stamped a little early (B-frames), which would overlap the end of
+            # the previous part; a 0.1s gap is invisible, an overlap upsets some TVs.
+            cmd += ["-output_ts_offset", f"{start - self.base + 0.1:.3f}"]
         cmd += ["-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
                 "-hls_flags", "single_file+independent_segments", "-hls_segment_type", "mpegts",
-                "-hls_segment_filename", self.ts]
+                "-hls_segment_filename", ts or self.ts]
         if not self.media["is_live"]:
             cmd += ["-hls_playlist_type", "event"]
-        return cmd + [self.m3u8]
+        return cmd + [m3u8 or self.m3u8]
 
     def _parse(self):
+        part = self.parts[-1]
         try:
-            with open(self.m3u8, encoding="utf-8") as f:
+            with open(part["m3u8"], encoding="utf-8") as f:
                 txt = f.read()
         except OSError:
             return
-        segs, t, dur, br = [], self.base, None, None
+        segs, t, dur, br = [], part["t0"], None, None
         for line in txt.splitlines():
             if line.startswith("#EXTINF:"):
                 dur = float(line[8:].split(",")[0])
@@ -669,37 +689,42 @@ class Session:
                 ln, _, off = line[17:].partition("@")
                 br = (int(off or 0), int(ln))
             elif line and not line.startswith("#") and dur is not None and br:
-                segs.append((t, dur, br[0], br[1]))
+                segs.append((t, dur, part["start"] + br[0], br[1]))
                 t += dur
                 dur = br = None
+        segs = self.kept + segs
         try:
-            written = os.path.getsize(self.ts)
+            written = part["start"] + os.path.getsize(part["ts"])
         except OSError:
-            written = 0
+            written = None
         with self.cond:
             if len(segs) >= len(self.segs):
                 self.segs = segs
                 self.starts = [s[0] for s in segs]
-            self.written = max(self.written, written)
+            if written is not None and written >= self.written:
+                self.written = written
             self.cond.notify_all()
 
     def _watch(self):
         while not self.closed:
-            alive = self.proc.poll() is None
-            self._parse()
-            if not alive:
-                time.sleep(0.3)
+            with self.swap:   # a restyle swaps the encoder: don't take its stop for the end
+                alive = self.proc.poll() is None
                 self._parse()
-                with self.cond:
-                    self.done = True
-                    if not self.segs:
-                        try:
-                            with open(os.path.join(self.dir, "ffmpeg.log"), encoding="utf-8", errors="replace") as f:
-                                err = f.read().strip().splitlines()
-                        except OSError:
-                            err = []
-                        self.error = (err[-1] if err else "the video could not be read")[:200]
-                    self.cond.notify_all()
+                if not alive:
+                    time.sleep(0.3)
+                    self._parse()
+                    self.watching = False
+                    with self.cond:
+                        self.done = True
+                        if not self.segs:
+                            try:
+                                with open(os.path.join(self.dir, "ffmpeg.log"), encoding="utf-8", errors="replace") as f:
+                                    err = f.read().strip().splitlines()
+                            except OSError:
+                                err = []
+                            self.error = (err[-1] if err else "the video could not be read")[:200]
+                        self.cond.notify_all()
+            if not alive:
                 if self.segs and not self.media["is_live"]:
                     src = sum(s.get("size") or 0 for s in self.media["sources"])
                     log(f"session {self.id}: done, {self.written / 1e6:.0f} MB"
@@ -766,25 +791,50 @@ class Session:
         return s[0] + s[1]
 
     # ---- serving
+    def read_at(self, pos, n):
+        """Up to n bytes of the stream at pos (from whichever part holds them)."""
+        parts = self.parts
+        i = max(j for j, p in enumerate(parts) if p["start"] <= pos)
+        end = parts[i + 1]["start"] if i + 1 < len(parts) else self.written
+        n = min(n, end - pos)
+        if n <= 0:
+            return b""
+        try:
+            with open(parts[i]["ts"], "rb") as f:
+                f.seek(pos - parts[i]["start"])
+                return f.read(n)
+        except OSError:
+            return b""
+
+    def sent_pos(self):
+        """How far into the stream the TV has been sent data (it can't be changed before that)."""
+        far = (self.vsize or 0) * 0.97     # ignore the TV peeking at the very end of the file
+        return max([v for v in self.reading.values() if not far or v < far] + [self.last_sent])
+
     def pump(self, wfile, pos, length=None):
-        """Send bytes from the growing file, following it as it's written; pad with nulls."""
-        sent = 0
-        with open(self.ts, "rb") as f:
-            f.seek(pos)
+        """Send bytes from the growing stream, following it as it's written; pad with nulls."""
+        sent, me = 0, object()
+        try:
             while length is None or sent < length:
                 if self.closed:
                     return
                 n = 65536 if length is None else min(65536, length - sent)
-                chunk = f.read(n)
+                with self.cond:   # atomic with restyle()'s cut-over (see there)
+                    chunk = self.read_at(pos + sent, n)
+                    if chunk:
+                        self.reading[me] = pos + sent + len(chunk)
                 if chunk:
                     wfile.write(chunk)
                     sent += len(chunk)
+                    if length is None or length > 4_000_000:
+                        self.last_sent = pos + sent
                     continue
                 if self.done:
                     break
                 with self.cond:
                     self.cond.wait(0.5)
-                f.seek(f.tell())
+        finally:
+            self.reading.pop(me, None)
         while length is not None and sent < length:
             n = min(len(NULLS), length - sent)
             wfile.write(NULLS[:n])
@@ -795,28 +845,75 @@ class Session:
         If the TV falls behind (it stalled or buffered), jump to the newest segment so it
         stays in sync with the broadcast instead of drifting further back."""
         i = k
-        with open(self.ts, "rb") as f:
-            while not self.closed:
-                segs = self.segs
-                if i < len(segs):
-                    if segs[-1][0] + segs[-1][1] - segs[i][0] > LIVE_MAX_LAG:
-                        log(f"session {self.id}: TV fell behind the live stream, catching up")
-                        i = max(i, len(segs) - 2)
-                    _, _, off, ln = segs[i]
-                    f.seek(off)
-                    left = ln
-                    while left > 0:
-                        chunk = f.read(min(65536, left))
-                        if not chunk:
-                            break
-                        wfile.write(chunk)
-                        left -= len(chunk)
-                    i += 1
-                elif self.done:
-                    return
-                else:
-                    with self.cond:
-                        self.cond.wait(0.5)
+        while not self.closed:
+            segs = self.segs
+            if i < len(segs):
+                if segs[-1][0] + segs[-1][1] - segs[i][0] > LIVE_MAX_LAG:
+                    log(f"session {self.id}: TV fell behind the live stream, catching up")
+                    i = max(i, len(segs) - 2)
+                _, _, off, ln = segs[i]
+                done = 0
+                while done < ln:
+                    chunk = self.read_at(off + done, min(65536, ln - done))
+                    if not chunk:
+                        break
+                    wfile.write(chunk)
+                    done += len(chunk)
+                i += 1
+            elif self.done:
+                return
+            else:
+                with self.cond:
+                    self.cond.wait(0.5)
+
+    def restyle(self, media):
+        """Change the subtitles drawn into the picture without the TV noticing: re-encode from
+        the first segment the TV hasn't been sent yet, with the new subtitles, and carry on the
+        same stream from there. False if that isn't possible right now."""
+        with self.swap:
+            with self.cond:
+                segs, safe = self.segs, self.sent_pos()
+            k = next((i for i, x in enumerate(segs) if x[2] >= safe), None)
+            if k is None:
+                if not segs or segs[-1][2] + segs[-1][3] < safe:
+                    return False
+                k = len(segs)        # right after the last finished segment
+            if k < len(segs):
+                t, x = segs[k][0], segs[k][2]
+            else:
+                t, x = segs[-1][0] + segs[-1][1], segs[-1][2] + segs[-1][3]
+            n = len(self.parts)
+            new = dict(self.media, subtitles=media["subtitles"], sub=media["sub"], sub_style=media["sub_style"])
+            sub_file = self.prepare_subtitles(new, t, f"final{n}.srt")   # fails before touching anything
+            if self.media["duration"] and t >= self.media["duration"] - 0.5:
+                self.media, self.sub_file = new, sub_file
+                return True          # the TV already has the whole video
+            ts, m3u8 = os.path.join(self.dir, f"media{n}.ts"), os.path.join(self.dir, f"index{n}.m3u8")
+            with self.cond:
+                # Cut over first: from here on the TV can't be sent old bytes past x (the new
+                # part is empty for now, so it waits a moment for the new encode).
+                if self.sent_pos() > x:
+                    return False
+                self.kept = segs[:k]
+                self.parts = [p for p in self.parts if p["start"] < x] + [{"start": x, "ts": ts, "m3u8": m3u8, "t0": t}]
+                self.segs, self.starts = self.kept, [s[0] for s in self.kept]
+                self.written, self.done = x, False
+            old = self.proc
+            if old and old.poll() is None:
+                old.kill()
+                try:
+                    old.wait(5)
+                except Exception:
+                    pass
+            self.media, self.sub_file = new, sub_file
+            self.proc = subprocess.Popen(self.ffmpeg_cmd(start=t, ts=ts, m3u8=m3u8), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, cwd=self.dir, stderr=self.errfile,
+                                         creationflags=NO_WINDOW)
+            if not self.watching:
+                self.watching = True
+                threading.Thread(target=self._watch, daemon=True).start()
+            log(f"session {self.id}: subtitles changed from {hms(t)} on (no reload)")
+            return True
 
     def close(self):
         self.closed = True
@@ -1163,6 +1260,16 @@ class Device:
         if index >= len(subs):
             raise RuntimeError("That subtitle track is gone.")
         m["subtitles"], m["sub"] = subs, index
+        s = self.session
+        if (self.mode == "file" and s and s.sub_file and index >= 0
+                and not any(d.session is s for d in DEVICES.values() if d is not self)):
+            # Subtitles already drawn in: change them in the stream itself, no reload on the TV
+            try:
+                if s.restyle(m):
+                    self.set_playing(m, s, self.mode, self.offset)
+                    return
+            except Exception as e:
+                log(f"subtitle change without reload failed ({str(e)[:80]}), restarting instead")
         try:
             pos = float(self.status().get("position") or 0)
         except Exception:
@@ -2378,9 +2485,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if head:
             return
-        with open(s.ts, "rb") as f:
-            f.seek(off)
-            self.wfile.write(f.read(ln))
+        self.wfile.write(s.read_at(off, ln))
 
 
 class Server(ThreadingHTTPServer):
