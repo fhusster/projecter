@@ -9,6 +9,7 @@
     <Rectangle id="bgfill" width="1920" height="1080" color="0x000000FF" />
     <Video id="video" width="1920" height="1080" translation="[0,0]" />
     <Group id="subs" />
+    <Timer id="tick" repeat="true" duration="0.04" />
     <Label id="hint" width="1920" height="1080" horizAlign="center" vertAlign="center"
            color="0x9A9AB0FF" text="Cast something from Projecter on your laptop." />
   </children>

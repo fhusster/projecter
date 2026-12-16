@@ -180,6 +180,7 @@ Open the **Subtitles** bar under the controls (web app, popup, or remote window)
 - **Tracks** — *Off*, the subtitles found on the page, and any you've added.
 - **Your own file** — drop an `.srt` / `.vtt` (or `.ass`) onto the remote window or anywhere on the web app, or click *choose one*.
 - **Look & timing** — **Size**, **Background** opacity, **Position** (bottom → top) and **Timing** (−15 s … +15 s). The preview updates as you drag; the TV updates when you let go (a quick reload from where you are). Your look is remembered.
+- **Auto-sync** — subtitles early or late? Click **Auto-sync** and Projecter listens to the movie, finds where people are talking, and lines the subtitles up with it (typically to within a few hundredths of a second). It fixes any shift (up to 3 minutes either way) and the slow drift of subtitles made for a different frame rate (25 vs 23.976 fps). The result is added as a new track, *"… · synced"*, and the Timing slider goes back to 0 (you can still fine-tune it). It takes a few seconds when the video is already on the laptop and up to a minute or two straight from the internet, since it listens to a few short stretches spread over the movie. If the subtitles don't match the speech at all (wrong movie), it says so and changes nothing.
 
 Where page subtitles come from:
 - `<track>` files on the video element, and tracks the player adds itself (including its "add subtitles" feature) — the one it's **showing** is used.

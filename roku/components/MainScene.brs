@@ -5,14 +5,61 @@ sub init()
     m.hint.font = "font:MediumSystemFont"
     m.hint.font.size = 42
     m.video.notificationInterval = 0.1
-    m.video.observeField("position", "render")
+    m.video.observeField("position", "onPosition")
+    m.video.observeField("state", "onState")
     m.cues = []
     m.offset = 0.0
     m.ctl = ""
     m.shown = invalid
     m.task = invalid
     m.style = {size: 20.0, bg: 0.0, pos: 6.0, delay: 0.0}
+    ' The video's position only arrives every few tenths of a second (and late): between
+    ' updates, a clock carries it on, so a line appears on the frame it's due, not up to
+    ' half a second later.
+    m.clock = CreateObject("roTimeSpan")
+    m.anchor = 0.0
+    m.playing = false
+    ' Lines are drawn ahead of time and kept (hidden) until they're due: building one takes
+    ' the TV long enough to be seen as lag.
+    m.cache = {}
+    m.cache.SetModeCaseSensitive()
+    m.cacheKeys = []
+    m.current = invalid
+    m.tick = m.top.findNode("tick")
+    m.tick.observeField("fire", "render")
+    m.tick.control = "start"
 end sub
+
+sub onPosition()
+    p = m.video.position
+    if m.playing
+        guess = m.anchor + m.clock.TotalMilliseconds() / 1000.0
+        ' a report a little behind the clock is just late: don't step back for it
+        if p <= guess and guess - p < 0.3 then return
+    end if
+    m.anchor = p
+    m.clock.Mark()
+end sub
+
+sub onState()
+    playing = (m.video.state = "playing")
+    if playing <> m.playing
+        m.anchor = m.video.position
+        m.clock.Mark()
+        m.playing = playing
+    end if
+end sub
+
+' where the video is right now (seconds into what the TV was sent)
+function videoTime() as float
+    t = m.anchor
+    if m.playing
+        e = m.clock.TotalMilliseconds() / 1000.0
+        if e > 2.0 then e = 2.0    ' no news for that long: something's wrong, don't run off
+        t = t + e
+    end if
+    return t
+end function
 
 function num(v as dynamic, fallback as float) as float
     if v = invalid then return fallback
@@ -45,6 +92,9 @@ sub play(a as object)
     c.streamFormat = "hls"
     if a.t <> invalid then c.title = a.t
     m.video.control = "stop"
+    m.anchor = 0.0
+    m.playing = false
+    m.clock.Mark()
     m.video.content = c
     m.video.control = "play"
     m.video.setFocus(true)
@@ -56,12 +106,23 @@ end sub
 
 sub applyStyle(a as object)
     s = m.style
+    look = [s.size, s.bg, s.pos]
     s.size = num(a.size, s.size)
     s.bg = num(a.bg, s.bg)
     s.pos = num(a.pos, s.pos)
     s.delay = num(a.delay, s.delay)
+    if look[0] <> s.size or look[1] <> s.bg or look[2] <> s.pos then clearDrawn()
     m.shown = invalid    ' redraw even if the same line is on screen
     render()
+end sub
+
+sub clearDrawn()
+    m.subs.removeChildrenIndex(m.subs.getChildCount(), 0)
+    m.cache = {}
+    m.cache.SetModeCaseSensitive()
+    m.cacheKeys = []
+    m.current = invalid
+    m.shown = invalid
 end sub
 
 sub loadCues()
@@ -76,15 +137,16 @@ end sub
 sub onCues()
     m.cues = m.task.cues
     if m.cues = invalid then m.cues = []
-    m.shown = invalid
+    clearDrawn()
     render()
 end sub
 
 ' ---- drawing: same maths as Projecter's burned-in subtitles (288-line canvas -> 1080 px)
 sub render()
-    t = m.offset + m.video.position - m.style.delay
+    t = m.offset + videoTime() - m.style.delay
     text = ""
     n = m.cues.Count()
+    k = -1
     if n > 0
         lo = 0
         hi = n - 1
@@ -107,11 +169,16 @@ sub render()
             i = i - 1
         end while
     end if
+    changed = true
     if m.shown <> invalid
-        if m.shown = text then return
+        if m.shown = text then changed = false
     end if
-    m.shown = text
-    draw(text)
+    if changed
+        m.shown = text
+        draw(text)
+    else if k + 1 < n
+        lineGroup(m.cues[k + 1][2])     ' get the next line ready before it's due
+    end if
 end sub
 
 function makeLabel(text as string, px as integer, color as string) as object
@@ -135,7 +202,33 @@ function splitLine(line as string, px as integer) as object
 end function
 
 sub draw(text as string)
-    m.subs.removeChildrenIndex(m.subs.getChildCount(), 0)
+    if m.current <> invalid then m.current.visible = false
+    m.current = invalid
+    if text = "" then return
+    g = lineGroup(text)
+    g.visible = true
+    m.current = g
+end sub
+
+' the drawn (hidden) group for a line, made on first use; the last few are kept
+function lineGroup(text as string) as object
+    if m.cache.DoesExist(text) then return m.cache[text]
+    g = CreateObject("roSGNode", "Group")
+    g.visible = false
+    build(g, text)
+    m.subs.appendChild(g)
+    m.cache[text] = g
+    m.cacheKeys.Push(text)
+    if m.cacheKeys.Count() > 8
+        old = m.cacheKeys.Shift()
+        og = m.cache[old]
+        m.cache.Delete(old)
+        if og <> invalid and (m.current = invalid or not og.isSameNode(m.current)) then m.subs.removeChild(og)
+    end if
+    return g
+end function
+
+sub build(g as object, text as string)
     if text = "" then return
     px = Int(m.style.size * 3.75 + 0.5)
     lines = []
@@ -164,17 +257,17 @@ sub draw(text as string)
             rect.width = r.width + pad * 2
             rect.height = lineH
             rect.translation = [x - pad, y]
-            m.subs.appendChild(rect)
+            g.appendChild(rect)
         else
             ' black outline + soft shadow, like the burned-in style
             for each o in [[-4, -4], [4, -4], [-4, 4], [4, 4], [0, -5], [0, 5], [-5, 0], [5, 0], [3, 6]]
                 sh = makeLabel(line, px, "0x000000FF")
                 sh.translation = [x + o[0], ty + o[1]]
-                m.subs.appendChild(sh)
+                g.appendChild(sh)
             end for
         end if
         lbl.translation = [x, ty]
-        m.subs.appendChild(lbl)
+        g.appendChild(lbl)
         y = y + lineH
     end for
 end sub

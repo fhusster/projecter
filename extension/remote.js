@@ -64,6 +64,7 @@ function mountRemote(root, opts = {}) {
         <div class="rm-sl"><span>Background</span><input type="range" data-k="bg" min="0" max="100" step="5"><b data-v="bg"></b></div>
         <div class="rm-sl"><span>Position</span><input type="range" data-k="pos" min="0" max="100" step="1"><b data-v="pos"></b></div>
         <div class="rm-sl"><span>Timing</span><input type="range" data-k="delay" min="-15" max="15" step="0.1"><b data-v="delay"></b></div>
+        <div class="rm-sync"><button class="rm-syncbtn" title="Listens to the movie and lines the subtitles up with what's being said">Auto-sync</button><span class="rm-syncmsg"></span></div>
         <div class="rm-cc-foot"><button class="rm-reset">Reset look</button><span class="rm-cc-hint">The TV updates when you let go (a quick reload).</span></div>
       </div>
     </div>`;
@@ -198,6 +199,7 @@ function mountRemote(root, opts = {}) {
       : list.length ? `Subtitles: Off · ${list.length} found on the page` : 'Subtitles: Off · add your own .srt';
     q('.rm-chev').textContent = q('.rm-ccp').hidden ? '▾' : '▴';
     if (!ok) { q('.rm-ccp').hidden = true; return; }
+    renderSync();
     // follow the style the TV is actually using (it may have been changed on the web page)
     if (player.sub_style && Date.now() - styleTouched > 15000 && JSON.stringify(player.sub_style) !== JSON.stringify(subStyle)) {
       subStyle = Object.assign({}, SUB_DEFAULT, player.sub_style); syncSliders();
@@ -213,6 +215,26 @@ function mountRemote(root, opts = {}) {
       control('subs', +b.dataset.i);
     });
   }
+
+  // Auto-sync: Projecter listens to the movie and lines the subtitles up with the speech
+  let syncSeen = '';
+  function renderSync() {
+    const sy = player.sync, run = !!sy && sy.state === 'running', btn = q('.rm-syncbtn');
+    btn.disabled = run || player.sub < 0;
+    btn.textContent = run ? `Listening… ${Math.round((sy.progress || 0) * 100)}%` : 'Auto-sync';
+    q('.rm-sync').classList.toggle('err', !!sy && sy.state === 'error');
+    q('.rm-syncmsg').textContent = sy ? sy.msg
+      : player.sub < 0 ? 'Turn on a track to line it up.' : 'Early or late? Line them up with the speech.';
+    const sig = sy ? sy.state + sy.msg : '';
+    if (sy && sy.state !== 'running' && syncSeen && sig !== syncSeen) {
+      message(sy.msg);
+      if (sy.state === 'done') {   // the timing is in the synced track now: the slider goes back to 0
+        subStyle.delay = 0; styleTouched = 0; syncSliders(); chrome.storage.sync.set({subStyle});
+      }
+    }
+    syncSeen = sig || syncSeen;
+  }
+  q('.rm-syncbtn').onclick = () => { syncSeen = 'started'; control('subs_sync'); };
 
   function syncSliders() {
     root.querySelectorAll('.rm-sl input').forEach(i => { i.value = subStyle[i.dataset.k]; });

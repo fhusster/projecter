@@ -1112,6 +1112,16 @@ def load_cues(sub):
 
 
 def _read_cues(sub, ident):
+    cues = sorted([round(a, 3), round(b, 3), TAG_RE.sub("", text).strip()] for a, b, text in raw_cues(sub))
+    cues = [c for c in cues if c[2]]
+    if not cues:
+        raise RuntimeError("no subtitle lines found in it")
+    return cues
+
+
+def raw_cues(sub):
+    """A subtitle track as [(start, end, text)], formatting tags kept."""
+    ident = sub.get("url") or hashlib.md5((sub.get("text") or "").encode()).hexdigest()
     folder = os.path.join(WORK, "subs", hashlib.md5(ident.encode()).hexdigest()[:10])
     os.makedirs(folder, exist_ok=True)
     raw = fetch_subtitle(sub, folder)
@@ -1120,12 +1130,233 @@ def _read_cues(sub, ident):
                        cwd=folder, capture_output=True, timeout=30, creationflags=NO_WINDOW, check=True)
         raw = "conv.srt"
     with open(os.path.join(folder, raw), encoding="utf-8", errors="replace") as f:
-        cues = parse_cues(f.read())
-    cues = sorted([round(a, 3), round(b, 3), TAG_RE.sub("", text).strip()] for a, b, text in cues)
-    cues = [c for c in cues if c[2]]
-    if not cues:
-        raise RuntimeError("no subtitle lines found in it")
-    return cues
+        return parse_cues(f.read())
+
+
+# ---------------------------------------------------------------------------- subtitle auto-sync
+# Lines subtitles up with the movie by listening to it (the idea behind ffsubsync/alass): the
+# soundtrack becomes a "someone is talking" signal at 10 ms steps, the subtitles a "a line is on
+# screen" signal, and every possible shift (and the usual frame-rate stretches, for subtitles
+# made for a 25 fps release of a 23.976 fps movie) is scored by how well the two agree. Several
+# stretches spread over the movie are sampled, so a slow drift is caught and corrected too.
+
+SYNC_FPS = 100                # analysis steps per second
+SYNC_RANGE = 180.0            # subtitles can be off by up to this much either way (seconds)
+SYNC_WINDOW = 150.0           # length of each sampled stretch of the soundtrack
+SYNC_SCALES = (1.0, 25 / 23.976, 23.976 / 25, 24 / 23.976, 23.976 / 24, 25 / 24, 24 / 25)
+
+
+def sync_windows(duration, around=0.0):
+    """Where to listen: (start, length) stretches covering the movie."""
+    if not duration:
+        return [(max(0.0, around - 30), 300.0)]
+    if duration <= 900:
+        return [(0.0, duration)]
+    n = 6 if duration > 2400 else 4
+    span = duration - SYNC_WINDOW
+    return [(span * (0.04 + 0.92 * i / (n - 1)), SYNC_WINDOW) for i in range(n)]
+
+
+def read_audio(src, t0, dur):
+    """[t0, t0 + dur) of a source's soundtrack as 16 kHz mono samples (int16 numpy array)."""
+    import numpy as np
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if src.get("local"):
+        cmd += ["-ss", f"{t0:.3f}", "-i", src["local"]]
+    elif is_hls(src):
+        # a proxy of its own: the one the TV is being fed keeps state about where it is
+        cmd += ["-extension_picky", "0", "-seg_max_retry", "3", "-ss", f"{t0:.3f}",
+                "-i", hls_input(dict(src, pid=None))]
+    else:
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in (src.get("headers") or {}).items())
+        if hdr:
+            cmd += ["-headers", hdr]
+        if src["url"].startswith("http"):
+            cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        cmd += ["-ss", f"{t0:.3f}", "-i", src["url"]]
+    cmd += ["-t", f"{dur:.3f}", "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
+    out = subprocess.run(cmd, capture_output=True, timeout=max(120, dur * 2), creationflags=NO_WINDOW)
+    if out.returncode and not out.stdout:
+        raise RuntimeError(out.stderr.decode(errors="replace").strip()[-150:] or "couldn't read the sound")
+    return np.frombuffer(out.stdout, dtype=np.int16)
+
+
+def speech_signal(pcm):
+    """How much it sounds like someone is talking, every 10 ms (zero mean, unit spread).
+    Speech sits in the 300-3400 Hz band and comes and goes syllable by syllable; music,
+    rumble and hiss either spread over all frequencies or hold steady."""
+    import numpy as np
+    x = pcm.astype(np.float32) / 32768.0
+    hop, win = 16000 // SYNC_FPS, 400
+    n = (len(x) - win) // hop + 1
+    if n < SYNC_FPS * 5:
+        return None
+    w = np.hanning(win).astype(np.float32)
+    band, total = np.empty(n, np.float32), np.empty(n, np.float32)
+    for a in range(0, n, 8000):   # in chunks: a whole movie's spectra wouldn't fit in memory
+        b = min(n, a + 8000)
+        idx = np.arange(a, b)[:, None] * hop + np.arange(win)[None, :]
+        p = np.abs(np.fft.rfft(x[idx] * w, axis=1)) ** 2        # 40 Hz per bin
+        band[a:b] = p[:, 8:86].sum(1)
+        total[a:b] = p[:, 1:].sum(1)
+    e = 10 * np.log10(band + 1e-9)
+    # loudness above the recent background (its 15th percentile over ~4 s)
+    k = 4 * SYNC_FPS
+    pad = np.pad(e, (k // 2, k - k // 2 - 1), mode="edge")
+    floor = np.percentile(np.lib.stride_tricks.sliding_window_view(pad, k)[:, ::4], 15, axis=1)
+    loud = np.clip((e - floor) / 12.0, 0, 1)
+    voice = np.clip(band / (total + 1e-9) * 1.4 - 0.2, 0, 1)   # share of energy in the voice band
+    v = np.convolve(loud * voice, np.ones(5) / 5, mode="same")
+    v = steady_removed(v)
+    sd = v.std()
+    return (v - v.mean()) / sd if sd > 1e-6 else None
+
+
+def steady_removed(x):
+    """Keep only the changes (talking starts, stops): what pins the timing down. Without this a
+    long stretch of chatter or of subtitles matches about equally well at many shifts."""
+    import numpy as np
+    k = 4 * SYNC_FPS
+    return x - np.convolve(x, np.ones(k) / k, mode="same")
+
+
+def cue_signal(cues, scale, t0, n):
+    """1 where a (stretched) subtitle line is on screen, from time t0 on, n steps."""
+    import numpy as np
+    d = np.zeros(n + 1, np.float32)
+    for a, b, _ in cues:
+        i = int(round((a * scale - t0) * SYNC_FPS))
+        j = int(round((b * scale - t0) * SYNC_FPS))
+        if j <= 0 or i >= n:
+            continue
+        d[max(i, 0)] += 1
+        d[min(j, n)] -= 1
+    return (np.cumsum(d)[:n] > 0).astype(np.float32)
+
+
+def sync_score(windows, cues, scale, rng):
+    """For every shift in [-rng, rng]: how well the subtitles match the speech, per window."""
+    import numpy as np
+    R = int(rng * SYNC_FPS)
+    curves = []
+    for t0, v in windows:
+        g = steady_removed(cue_signal(cues, scale, t0 - rng, len(v) + 2 * R))
+        # r[k] = sum v[i] * g[i + k]; a shift of `off` seconds lines g up at k = R - off
+        size = 1 << int(np.ceil(np.log2(len(g) + len(v))))
+        r = np.fft.irfft(np.fft.rfft(g, size) * np.conj(np.fft.rfft(v, size)), size)[:2 * R + 1]
+        curves.append(r[::-1] / len(v))    # index o -> shift (o - R) / SYNC_FPS
+    return curves
+
+
+def peak(curve, lo=0, hi=None):
+    """Best index in curve[lo:hi], refined between steps."""
+    hi = len(curve) if hi is None else hi
+    i = lo + int(curve[lo:hi].argmax())
+    if 0 < i < len(curve) - 1:
+        a, b, c = curve[i - 1], curve[i], curve[i + 1]
+        den = a - 2 * b + c
+        if den < 0:
+            return i + 0.5 * (a - c) / den
+    return float(i)
+
+
+def find_sync(windows, cues, progress=None):
+    """windows: [(start time, speech signal)]. Returns (scale, a, b, confidence): a cue at time t
+    belongs at scale*t + a + b*scale*t."""
+    import numpy as np
+    best = None
+    for n, scale in enumerate(SYNC_SCALES):
+        curves = sync_score(windows, cues, scale, SYNC_RANGE)
+        total = np.sum(curves, axis=0)
+        o = int(total.argmax())
+        # how far the best shift stands out from the best other one (away from its own hump)
+        rest = np.concatenate([total[:max(0, o - 2 * SYNC_FPS)], total[o + 2 * SYNC_FPS:]])
+        z = total[o] / max(rest.max(), 1e-9) if total[o] > 0 else 0.0
+        # another frame rate must beat the plain one clearly: 1.001 apart is nearly a tie
+        if not best or total[o] > best[4] * 1.05:
+            best = (z, scale, o, curves, total[o])
+        if progress:
+            progress(n + 1, len(SYNC_SCALES))
+    z, scale, o, curves, _ = best
+    R = int(SYNC_RANGE * SYNC_FPS)
+    off = (o - R) / SYNC_FPS
+    # each window on its own, near the overall answer: catches a slow drift
+    pts = []
+    near = int(3 * SYNC_FPS)
+    for (t0, v), c in zip(windows, curves):
+        lo, hi = max(0, o - near), min(len(c), o + near + 1)
+        if c[lo:hi].max() <= 0:
+            continue
+        p = peak(c, lo, hi)
+        sd = c.std() + 1e-9
+        strength = (c[int(round(p))] - np.median(c)) / sd
+        if strength > 3:
+            pts.append((t0 + len(v) / SYNC_FPS / 2, (p - R) / SYNC_FPS, strength))
+    a, b = off, 0.0
+    if pts:
+        t, y, w = (np.array(x, float) for x in zip(*pts))
+        a = float(np.average(y, weights=w))
+        if len(pts) >= 3 and t.max() - t.min() > 600:
+            for _ in range(2):   # fit a line, drop the stretches that disagree, fit again
+                A = np.vstack([np.ones_like(t), t]).T * np.sqrt(w)[:, None]
+                coef = np.linalg.lstsq(A, y * np.sqrt(w), rcond=None)[0]
+                keep = np.abs(y - (coef[0] + coef[1] * t)) < 0.35
+                if keep.sum() < 3:
+                    break
+                t, y, w = t[keep], y[keep], w[keep]
+            if abs(coef[1]) < 0.002:     # more than that is a frame-rate stretch, handled above
+                a, b = float(coef[0]), float(coef[1])
+    return scale, a, b, float(z)
+
+
+def auto_sync(media, sub, local=None, progress=None):
+    """Work out the timing of a subtitle track from the movie's sound. Returns (cues, report).
+    local: a finished local copy of the video (much faster than the internet source)."""
+    import numpy as np   # noqa: F401  (fail early, with a clear message, if it's missing)
+    cues = sorted(raw_cues(sub))
+    if len(cues) < 10:
+        raise RuntimeError("that track has too few lines to line up")
+    src = {"local": local} if local else media["sources"][-1]   # [-1]: the sound, when split
+    spans = sync_windows(media.get("duration") or 0)
+    done = [0]
+
+    def one(span):
+        v = speech_signal(read_audio(src, *span))
+        done[0] += 1
+        if progress:
+            progress(0.85 * done[0] / len(spans))
+        return (span[0], v) if v is not None else None
+
+    with ThreadPoolExecutor(3) as ex:
+        windows = [w for w in ex.map(one, spans) if w]
+    if not windows:
+        raise RuntimeError("couldn't hear anything in the video")
+    scale, a, b, z = find_sync(windows, cues, lambda i, n: progress and progress(0.85 + 0.15 * i / n))
+    if z < 1.3:
+        log(f"subtitle sync: no clear match (score {z:.2f})")
+        raise RuntimeError("couldn't match these subtitles to the speech (are they for this video?)")
+
+    def fix(t):
+        t = t * scale
+        return t + a + b * t
+
+    out = [(fix(x), fix(y), text) for x, y, text in cues]
+    mid = (media.get("duration") or cues[-1][1]) / 2
+    shift = fix(mid) - mid
+    report = {"shift": round(shift, 2), "stretch": round(scale * (1 + b), 5), "sure": round(z, 1)}
+    log(f"subtitle sync: shift {shift:+.2f}s at the middle, stretch {scale * (1 + b):.5f}, "
+        f"confidence {z:.1f}")
+    return out, report
+
+
+def cues_to_srt(cues):
+    out, n = [], 0
+    for a, b, text in cues:
+        if b <= 0:
+            continue
+        n += 1
+        out.append(f"{n}\n{srt_time(a)} --> {srt_time(b)}\n{text}\n")
+    return "\n".join(out)
 
 
 def get_session(media, start=0.0):
@@ -1192,6 +1423,7 @@ class Device:
         self.mode = None
         self.busy = None
         self.notice = None
+        self.sync = None          # subtitle auto-sync job: {state, progress, msg}
 
     @property
     def name(self):
@@ -1239,7 +1471,9 @@ class Device:
               "sub": m.get("sub", -1) if (self.session and self.session.sub_file) or self.mode == "channel" else -1,
               "subs_ok": self.mode in ("file", "hls", "channel") and not m["is_live"],
               "live_subs": self.mode == "channel",   # subtitle changes apply instantly (no restart)
-              "sub_style": dict(SUB_STYLE, **(m.get("sub_style") or {}))}
+              "sub_style": dict(SUB_STYLE, **(m.get("sub_style") or {})),
+              "sync": {k: v for k, v in self.sync.items() if k != "key"}
+              if self.sync and self.sync.get("key") == m["key"] else None}
         if self.session and self.session.sub_error:
             st["notice"] = self.session.sub_error
         try:
@@ -1247,6 +1481,48 @@ class Device:
         except Exception as e:
             st.update({"state": "unknown", "position": 0, "error": str(e)[:120]})
         return st
+
+    def start_sync(self):
+        """Line the current subtitle track up with the movie's speech (in the background)."""
+        m = self.media
+        if self.sync and self.sync.get("state") == "running" and self.sync.get("key") == m["key"]:
+            return
+        if not sub_on(m):
+            raise RuntimeError("Turn on a subtitle track (or add your .srt) first, then auto-sync it.")
+        sub = m["subtitles"][m["sub"]]
+        s = self.session
+        # A finished plain copy of the video on this laptop is far quicker to listen to
+        local = s.ts if (s and not s.closed and s.done and not s.vbitrate and len(s.parts) == 1
+                         and not s.base and os.path.exists(s.ts)) else None
+        job = self.sync = {"key": m["key"], "state": "running", "progress": 0.0, "msg": "Listening to the movie..."}
+        threading.Thread(target=self._sync, args=(job, m, sub, local), daemon=True).start()
+
+    def _sync(self, job, m, sub, local):
+        try:
+            cues, rep = auto_sync(m, sub, local, progress=lambda f: job.update(progress=round(f, 3)))
+            label = re.sub(r" · synced$", "", sub.get("label") or sub.get("lang") or "Subtitles")[:50] + " · synced"
+            job["msg"] = "Putting the synced subtitles on the TV..."
+            with self.lock:
+                if not self.media or self.media["key"] != m["key"]:
+                    raise RuntimeError("the video changed meanwhile")
+                # syncing again replaces the earlier synced copy instead of piling them up
+                subs = [x for x in self.media["subtitles"] if x.get("label") != label]
+                if len(subs) != len(self.media["subtitles"]):
+                    cur = self.media["subtitles"][self.media["sub"]] if sub_on(self.media) else None
+                    self.media = dict(self.media, subtitles=subs, sub=subs.index(cur) if cur in subs else -1)
+                style = dict(SUB_STYLE, **(self.media.get("sub_style") or {}))
+                style["delay"] = 0.0   # the timing is in the new track itself now
+                self.switch_subtitles(-1, extra={"label": label, "text": cues_to_srt(cues)}, style=style)
+            # compared with what was on screen (which included the timing slider)
+            sh = rep["shift"] - float(dict(SUB_STYLE, **(m.get("sub_style") or {}))["delay"])
+            msg = ("They were already in sync." if abs(sh) < 0.05 else
+                   f"Subtitles moved {abs(sh):.2f}s {'later' if sh > 0 else 'earlier'}.")
+            if abs(rep["stretch"] - 1) > 0.0005:
+                msg += " Also stretched to the movie's frame rate."
+            job.update(state="done", progress=1.0, msg=msg, report=rep)
+        except Exception as e:
+            log(f"subtitle sync failed: {e}")
+            job.update(state="error", msg=f"Auto-sync didn't work: {str(e)[:140]}")
 
     def switch_subtitles(self, index, extra=None, style=None):
         """Turn subtitles off (-1), pick a track, add one (extra = {label, text}), or restyle."""
@@ -2135,10 +2411,12 @@ def control(dev, action, value):
         return {"ok": True}
     if not dev.media:
         raise RuntimeError("Nothing is playing.")
-    if action in ("subs", "subs_add", "subs_style"):
+    if action in ("subs", "subs_add", "subs_style", "subs_sync"):
         if dev.media["is_live"] or dev.mode == "youtube":
             raise RuntimeError("Subtitles work for videos (not live streams or Roku's YouTube app).")
-        if action == "subs":
+        if action == "subs_sync":
+            dev.start_sync()
+        elif action == "subs":
             dev.switch_subtitles(int(value))
         elif action == "subs_add":
             if not parse_cues((value or {}).get("text") or ""):
@@ -2680,6 +2958,14 @@ header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:26p
 .sl{display:grid;grid-template-columns:92px 1fr 54px;align-items:center;gap:10px;margin-top:10px;font-size:13px;color:var(--mute)}
 .sl input{width:100%;accent-color:#7a5cff}
 .sl b{text-align:right;color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.sync{display:flex;align-items:center;gap:12px;margin-top:14px;font-size:12.5px;color:var(--mute)}
+.sync button{flex:none;padding:8px 14px;border-radius:99px;font-size:13px;font-weight:600;background:var(--grad);color:#fff}
+.sync button:disabled{opacity:.55;cursor:default}
+#syncmsg{min-width:0}
+.sync.err #syncmsg{color:#ff8f8f}
+.syncbar{height:3px;margin-top:8px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden}
+.syncbar[hidden]{display:none}
+.syncbar i{display:block;height:100%;width:0;background:var(--grad);transition:width .4s}
 .ccfoot{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:12px;font-size:12px;color:var(--dim)}
 .ccfoot button{color:#b9a8ff;font-weight:600;font-size:13px}
 .dropall{position:fixed;inset:0;z-index:60;display:none;place-items:center;background:rgba(7,8,12,.75);backdrop-filter:blur(6px);
@@ -2800,6 +3086,8 @@ kbd{font:600 11px Inter;padding:2px 6px;border-radius:5px;background:rgba(255,25
         <div class="sl"><span>Background</span><input type="range" data-k="bg" min="0" max="100" step="5"><b data-v="bg"></b></div>
         <div class="sl"><span>Position</span><input type="range" data-k="pos" min="0" max="100" step="1"><b data-v="pos"></b></div>
         <div class="sl"><span>Timing</span><input type="range" data-k="delay" min="-15" max="15" step="0.1"><b data-v="delay"></b></div>
+        <div class="sync" id="sync"><button id="syncbtn" title="Listens to the movie and lines the subtitles up with what's being said">Auto-sync</button><span id="syncmsg"></span></div>
+        <div class="syncbar" id="syncbar" hidden><i id="syncfill"></i></div>
       </div>
     </div>
   </section>
@@ -2978,6 +3266,26 @@ function render() {
 // ---------------------------------------------------------------- subtitles
 const SUB_DEFAULT = {size: 20, bg: 0, pos: 6, delay: 0};
 let subStyle = {...SUB_DEFAULT}, styleTimer = null, styleTouched = 0, lastNotice = '', liveTimer = null, liveSent = 0;
+let syncSeen = '';
+
+function renderSync(p) {
+  const sy = p.sync, run = !!sy && sy.state === 'running', btn = $('#syncbtn');
+  btn.disabled = run || p.sub < 0;
+  btn.textContent = run ? `Listening… ${Math.round((sy.progress || 0) * 100)}%` : 'Auto-sync';
+  $('#sync').classList.toggle('err', !!sy && sy.state === 'error');
+  $('#syncmsg').textContent = sy ? sy.msg
+    : p.sub < 0 ? 'Turn on a track, then line it up with the speech.'
+    : 'Subtitles early or late? Auto-sync lines them up with what’s being said.';
+  $('#syncbar').hidden = !run;
+  $('#syncfill').style.width = run ? Math.round((sy.progress || 0) * 100) + '%' : '0';
+  const sig = sy ? sy.state + sy.msg : '';
+  if (sy && sy.state !== 'running' && syncSeen && sig !== syncSeen) {
+    toast(sy.msg, sy.state === 'error' ? 'err' : '');
+    if (sy.state === 'done') styleTouched = 0;   // follow the TV: the timing slider went back to 0
+  }
+  syncSeen = sig || syncSeen;
+}
+$('#syncbtn').onclick = () => { syncSeen = 'started'; control('subs_sync'); };
 
 function renderSubs(p) {
   const ok = p && p.subs_ok && !p.busy, list = (p && p.subtitles) || [], bar = $('#subbar');
@@ -2988,6 +3296,7 @@ function renderSubs(p) {
     : list.length ? `Subtitles: Off · ${list.length} found on the page` : 'Subtitles: Off · add your own .srt';
   $('#chev').textContent = $('#ccp').hidden ? '▾' : '▴';
   if (!(p && p.subs_ok)) { $('#ccp').hidden = true; return; }
+  renderSync(p);
   // follow the TV's actual style, unless you've just moved a slider here
   if (p.sub_style && Date.now() - styleTouched > 15000 && JSON.stringify(p.sub_style) !== JSON.stringify(subStyle)) {
     subStyle = {...SUB_DEFAULT, ...p.sub_style}; syncSliders();
