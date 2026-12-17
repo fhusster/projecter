@@ -235,6 +235,10 @@ def resolve(url):
         log("yt-dlp could not read it:", str(e)[:200])
         media = sniff_page(url)
         if not media:
+            if re.search(r"cloudflare|anti-bot|impersonat", str(e), re.I):
+                raise RuntimeError("This site only lets web browsers open its pages, so Projecter can't read it from "
+                                   "a link. Open the page in your browser, start the video, then use the Project "
+                                   "button on it.")
             msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)?", "", str(e)).split("\n")[0]
             raise RuntimeError(f"Couldn't find a video there. {msg[:180]}")
     RESOLVED[url] = (time.time(), media)
@@ -459,6 +463,69 @@ def rewrite_playlist(pid, url, text):
         for n in sorted(st["segs"])[:10000]:
             del st["segs"][n]
     return "\n".join(out) + "\n"
+
+
+def trim_playlist(text, t0, dur):
+    """Cut an HLS media playlist down to the segments that cover [t0, t0 + dur). Returns
+    (playlist, start): `start` is where its first segment begins in the whole video.
+    Reading such a playlist from its beginning is the one way to get a stretch of a stream
+    whose position is known for sure: seeking, ffmpeg lands seconds early in sound-only
+    streams."""
+    head, segs, tags = [], [], []
+    key = init = None
+    seq, d, ends = 0, 0.0, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("#"):
+            segs.append({"tags": tags, "uri": line, "dur": d, "key": key, "init": init})
+            tags, d = [], 0.0
+        elif line.startswith("#EXTINF:"):
+            try:
+                d = float(line[8:].split(",")[0])
+            except ValueError:
+                d = 0.0
+            tags.append(line)
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            tags.append(line)          # (made explicit below: "n" alone means "after the last one")
+        elif line.startswith("#EXT-X-KEY"):
+            key = line
+        elif line.startswith("#EXT-X-MAP"):
+            init = line
+        elif line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            seq = int(re.sub(r"\D", "", line) or 0)
+        elif line.startswith(("#EXT-X-ENDLIST", "#EXT-X-START")):
+            pass
+        elif segs or tags or line.startswith(("#EXT-X-DISCONTINUITY", "#EXT-X-PROGRAM-DATE-TIME", "#EXT-X-GAP")):
+            if not line.startswith("#EXT-X-DISCONTINUITY-SEQUENCE"):
+                tags.append(line)
+        else:
+            head.append(line)
+    for g in segs:
+        for i, tag in enumerate(g["tags"]):
+            if tag.startswith("#EXT-X-BYTERANGE:"):
+                n, _, off = tag[17:].partition("@")
+                off = int(off) if off else ends.get(g["uri"], 0)
+                ends[g["uri"]] = off + int(n)
+                g["tags"][i] = f"#EXT-X-BYTERANGE:{int(n)}@{off}"
+    starts, t = [], 0.0
+    for g in segs:
+        starts.append(t)
+        t += g["dur"]
+    k = max((i for i, x in enumerate(starts) if x <= t0 + 0.001), default=0)
+    m = next((i for i, x in enumerate(starts) if x >= t0 + dur), len(segs))
+    out = head + [f"#EXT-X-MEDIA-SEQUENCE:{seq + k}"]
+    key = init = None
+    for g in segs[k:max(m, k + 1)]:
+        if g["key"] != key:
+            key = g["key"]
+            out.append(key or "#EXT-X-KEY:METHOD=NONE")
+        if g["init"] != init and g["init"]:
+            init = g["init"]
+            out.append(init)
+        out += g["tags"] + [g["uri"]]
+    return "\n".join(out + ["#EXT-X-ENDLIST"]) + "\n", (starts[k] if segs else 0.0)
 
 
 def fetch_segment(headers, url):
@@ -935,6 +1002,12 @@ class Session:
 SUB_STYLE = {"size": 20, "bg": 0, "pos": 6, "delay": 0.0}
 
 
+def new_track(x):
+    """A subtitle track to add to a video, from {label, text, and maybe what we know about it}."""
+    return dict({k: x[k] for k in ("lang", "synced", "found", "nth", "of") if x.get(k)},
+                label=(x.get("label") or "My subtitles")[:60], text=x.get("text") or "")
+
+
 def sub_on(media):
     i = media.get("sub", -1)
     return i is not None and 0 <= i < len(media.get("subtitles") or []) and not media["is_live"]
@@ -1146,10 +1219,10 @@ SYNC_WINDOW = 150.0           # length of each sampled stretch of the soundtrack
 SYNC_SCALES = (1.0, 25 / 23.976, 23.976 / 25, 24 / 23.976, 23.976 / 24, 25 / 24, 24 / 25)
 
 
-def sync_windows(duration, around=0.0):
+def sync_windows(duration):
     """Where to listen: (start, length) stretches covering the movie."""
     if not duration:
-        return [(max(0.0, around - 30), 300.0)]
+        return [(0.0, 600.0)]
     if duration <= 900:
         return [(0.0, duration)]
     n = 6 if duration > 2400 else 4
@@ -1157,28 +1230,65 @@ def sync_windows(duration, around=0.0):
     return [(span * (0.04 + 0.92 * i / (n - 1)), SYNC_WINDOW) for i in range(n)]
 
 
-def read_audio(src, t0, dur):
-    """[t0, t0 + dur) of a source's soundtrack as 16 kHz mono samples (int16 numpy array)."""
+def read_audio(src, t0, dur, stop=None):
+    """About [t0, t0 + dur) of a source's soundtrack: (16 kHz mono samples as an int16 numpy
+    array, where exactly they start). stop(): True to give up right away (the download is killed)."""
     import numpy as np
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    # No seek for the very start: "seek to 0" makes ffmpeg drop the first second of a stream.
+    seek = ["-ss", f"{t0:.3f}"] if t0 > 0 else []
+    own = st = None
     if src.get("local"):
-        cmd += ["-ss", f"{t0:.3f}", "-i", src["local"]]
+        cmd += seek + ["-i", src["local"]]
     elif is_hls(src):
-        # a proxy of its own: the one the TV is being fed keeps state about where it is
-        cmd += ["-extension_picky", "0", "-seg_max_retry", "3", "-ss", f"{t0:.3f}",
-                "-i", hls_input(dict(src, pid=None))]
+        # Through a proxy of its own (the one the TV is being fed keeps state about where it
+        # is), which hands ffmpeg only the segments of this stretch: see trim_playlist.
+        own = dict(src, pid=None)
+        url = hls_input(own)
+        st = HLS_PROXY[own["pid"]]
+        st["window"] = (t0, dur)
+        cmd += ["-extension_picky", "0", "-seg_max_retry", "3", "-i", url]
     else:
         hdr = "".join(f"{k}: {v}\r\n" for k, v in (src.get("headers") or {}).items())
         if hdr:
             cmd += ["-headers", hdr]
         if src["url"].startswith("http"):
             cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-        cmd += ["-ss", f"{t0:.3f}", "-i", src["url"]]
-    cmd += ["-t", f"{dur:.3f}", "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
-    out = subprocess.run(cmd, capture_output=True, timeout=max(120, dur * 2), creationflags=NO_WINDOW)
-    if out.returncode and not out.stdout:
-        raise RuntimeError(out.stderr.decode(errors="replace").strip()[-150:] or "couldn't read the sound")
-    return np.frombuffer(out.stdout, dtype=np.int16)
+        cmd += seek + ["-i", src["url"]]
+    # first_pts=0: sound that starts a little after the picture (or after the seek point) is
+    # padded with silence, so sample n is always exactly n/16000 s after t0
+    cmd += ([] if own else ["-t", f"{dur:.3f}"]) + ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
+                                                    "-af", "aresample=async=1:first_pts=0", "-f", "s16le", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=NO_WINDOW)
+    give_up = time.time() + max(90, dur * 1.5)
+    try:
+        while True:
+            try:
+                pcm, err = proc.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if stop and stop():
+                    raise RuntimeError("stopped")
+                if time.time() > give_up:
+                    raise RuntimeError("the video's server is too slow")
+    finally:
+        if proc.poll() is None:      # stopped or too slow: don't leave it downloading
+            proc.kill()
+            proc.communicate()
+        if own:   # its downloaded segments would otherwise stay in memory for good
+            HLS_PROXY.pop(own["pid"], None)
+            for fut in list(st["cache"].values()):
+                fut.cancel()
+            st["cache"].clear()
+    if len(pcm) < 16000 * 2 * min(dur, 20):   # under 20 s of sound: it didn't really work
+        err = err.decode(errors="replace").strip().splitlines()
+        raise RuntimeError((err[-1][-120:] if err else "") or "couldn't read the sound")
+    if own:
+        if "window_start" not in st:
+            raise RuntimeError("couldn't tell where in the stream that was")
+        t0 = st["window_start"]
+    return np.frombuffer(pcm[:len(pcm) // 2 * 2], dtype=np.int16), max(0.0, t0)
 
 
 def speech_signal(pcm):
@@ -1249,104 +1359,708 @@ def sync_score(windows, cues, scale, rng):
 
 
 def peak(curve, lo=0, hi=None):
-    """Best index in curve[lo:hi], refined between steps."""
+    """Best index in curve[lo:hi], refined between steps (when the top isn't on the edge)."""
     hi = len(curve) if hi is None else hi
     i = lo + int(curve[lo:hi].argmax())
-    if 0 < i < len(curve) - 1:
+    if lo < i < hi - 1:
         a, b, c = curve[i - 1], curve[i], curve[i + 1]
         den = a - 2 * b + c
         if den < 0:
-            return i + 0.5 * (a - c) / den
+            return i + max(-0.5, min(0.5, 0.5 * (a - c) / den))
     return float(i)
 
 
+NOISE_RE = re.compile(r"^(?:[\[(（【][^\])）】]*[\])）】]|[♪♫#].*|.*[♪♫#])$")
+
+
+def spoken(text):
+    """Is this subtitle line something people say? '[door slams]', '(MUSIC)' and '♪ la la ♪'
+    aren't: there's no talking to match them to."""
+    lines = [x.strip(" -–—\t") for x in TAG_RE.sub("", text).split("\n")]
+    return any(x and re.search(r"\w", x) and not NOISE_RE.match(x) for x in lines)
+
+
 def find_sync(windows, cues, progress=None):
-    """windows: [(start time, speech signal)]. Returns (scale, a, b, confidence): a cue at time t
-    belongs at scale*t + a + b*scale*t."""
+    """windows: [(start time, speech signal)]. Returns a dict: scale, a, b (a cue at time t belongs
+    at scale*t + a + b*scale*t), score, and how many stretches agree / say something else."""
     import numpy as np
+    R = int(SYNC_RANGE * SYNC_FPS)
+    guard = 2 * SYNC_FPS
     best = None
     for n, scale in enumerate(SYNC_SCALES):
         curves = sync_score(windows, cues, scale, SYNC_RANGE)
         total = np.sum(curves, axis=0)
         o = int(total.argmax())
-        # how far the best shift stands out from the best other one (away from its own hump)
-        rest = np.concatenate([total[:max(0, o - 2 * SYNC_FPS)], total[o + 2 * SYNC_FPS:]])
-        z = total[o] / max(rest.max(), 1e-9) if total[o] > 0 else 0.0
         # another frame rate must beat the plain one clearly: 1.001 apart is nearly a tie
-        if not best or total[o] > best[4] * 1.05:
-            best = (z, scale, o, curves, total[o])
+        if not best or total[o] > best[3] * 1.05:
+            best = (scale, o, curves, total[o], total)
         if progress:
             progress(n + 1, len(SYNC_SCALES))
-    z, scale, o, curves, _ = best
-    R = int(SYNC_RANGE * SYNC_FPS)
+    scale, o, curves, top, total = best
+    # how far the best shift stands out from the best other one (away from its own hump)
+    rest = np.concatenate([total[:max(0, o - guard)], total[o + guard:]])
+    score = float(top / max(rest.max(), 1e-9)) if top > 0 else 0.0
     off = (o - R) / SYNC_FPS
-    # each window on its own, near the overall answer: catches a slow drift
-    pts = []
+
+    # Each stretch on its own. Near the overall answer: its exact shift (they differ a little
+    # when there's a slow drift). Over the whole range: does it, by itself, pick the same
+    # answer (then it "agrees": that can't be luck), or clearly another one ("differs")?
+    pts, agree, differ, usable = [], 0, 0, 0
     near = int(3 * SYNC_FPS)
     for (t0, v), c in zip(windows, curves):
+        t1 = t0 + len(v) / SYNC_FPS
+        lines = sum(1 for x, y, _ in cues if x * scale + off < t1 and y * scale + off > t0)
+        if lines < 5:
+            continue          # (almost) nobody talks here: says nothing either way
+        usable += 1
         lo, hi = max(0, o - near), min(len(c), o + near + 1)
-        if c[lo:hi].max() <= 0:
-            continue
+        own = int(c.argmax())
+        other = np.concatenate([c[:max(0, own - guard)], c[own + guard:]])
+        clear = c[own] / max(other.max(), 1e-9) if c[own] > 0 else 0.0
+        if lo <= own < hi:
+            agree += 1
+        elif clear >= 1.3:
+            differ += 1
         p = peak(c, lo, hi)
-        sd = c.std() + 1e-9
-        strength = (c[int(round(p))] - np.median(c)) / sd
+        strength = (c[int(round(p))] - np.median(c)) / (c.std() + 1e-9)
         if strength > 3:
-            pts.append((t0 + len(v) / SYNC_FPS / 2, (p - R) / SYNC_FPS, strength))
+            pts.append(((t0 + t1) / 2, (p - R) / SYNC_FPS, strength))
     a, b = off, 0.0
     if pts:
         t, y, w = (np.array(x, float) for x in zip(*pts))
-        a = float(np.average(y, weights=w))
+        order = np.argsort(y)      # weighted median: one odd stretch can't pull it away
+        a = float(y[order][np.searchsorted(np.cumsum(w[order]), w.sum() / 2)])
         if len(pts) >= 3 and t.max() - t.min() > 600:
+            ok = np.abs(y - a) < 1.5
             for _ in range(2):   # fit a line, drop the stretches that disagree, fit again
-                A = np.vstack([np.ones_like(t), t]).T * np.sqrt(w)[:, None]
-                coef = np.linalg.lstsq(A, y * np.sqrt(w), rcond=None)[0]
-                keep = np.abs(y - (coef[0] + coef[1] * t)) < 0.35
-                if keep.sum() < 3:
+                if ok.sum() < 3:
                     break
-                t, y, w = t[keep], y[keep], w[keep]
-            if abs(coef[1]) < 0.002:     # more than that is a frame-rate stretch, handled above
-                a, b = float(coef[0]), float(coef[1])
-    return scale, a, b, float(z)
+                A = np.vstack([np.ones(ok.sum()), t[ok]]).T * np.sqrt(w[ok])[:, None]
+                c0, c1 = np.linalg.lstsq(A, y[ok] * np.sqrt(w[ok]), rcond=None)[0]
+                ok = np.abs(y - (c0 + c1 * t)) < 0.35
+            else:
+                # a real drift, not just the stretches' own few hundredths of scatter (and not
+                # a frame-rate stretch: those are handled above)
+                if ok.sum() >= 3 and 0.15 < abs(c1) * (t.max() - t.min()) and abs(c1) < 0.002:
+                    a, b = float(c0), float(c1)
+    return {"scale": scale, "a": a, "b": b, "score": score, "agree": agree, "differ": differ,
+            "usable": usable}
 
 
-def auto_sync(media, sub, local=None, progress=None):
-    """Work out the timing of a subtitle track from the movie's sound. Returns (cues, report).
-    local: a finished local copy of the video (much faster than the internet source)."""
-    import numpy as np   # noqa: F401  (fail early, with a clear message, if it's missing)
-    cues = sorted(raw_cues(sub))
-    if len(cues) < 10:
-        raise RuntimeError("that track has too few lines to line up")
+SYNC_CACHE = {}     # (video, subtitle track) -> the answer found before
+
+
+def sync_listen(media, local=None, progress=None, stop=None, sounds=None):
+    """Listen to stretches of the movie: [(start time, speech signal)], cut into pieces of a
+    few minutes so that they can check each other. local: a finished local copy of the video
+    (much faster than the internet source). stop(): True to give up. sounds: a list that gets
+    the sound itself, [(start time, samples)], for hear_words."""
+    try:
+        import numpy as np
+    except ImportError:
+        raise RuntimeError("it needs numpy: run 'pip install numpy' and restart Projecter")
     src = {"local": local} if local else media["sources"][-1]   # [-1]: the sound, when split
+    if not local and is_hls(src) and len(src.get("variants") or []) > 1 and src.get("vcodec") != "none":
+        # sound and picture in one stream that comes in several qualities: the smallest one
+        # sounds the same and downloads many times faster
+        src = dict(src, url=src["variants"][-1], variants=[src["variants"][-1]])   # (often sound only)
     spans = sync_windows(media.get("duration") or 0)
-    done = [0]
+    done, errors = [0], []
 
     def one(span):
-        v = speech_signal(read_audio(src, *span))
+        v, at = None, span[0]
+        for attempt in range(2):     # a hiccup on the video's server: try that stretch again
+            if stop and stop():
+                return None
+            try:
+                pcm, at = read_audio(src, *span, stop=stop)
+                v = speech_signal(pcm)
+                if sounds is not None and v is not None:
+                    n = min(len(pcm), int(WORDS_TOTAL / len(spans) * 16000))
+                    k = (len(pcm) - n) // 2
+                    sounds.append((at + k / 16000, pcm[k:k + n].copy()))
+                break
+            except Exception as e:
+                if stop and stop():
+                    return None
+                errors.append(str(e))
+                time.sleep(1)
         done[0] += 1
         if progress:
-            progress(0.85 * done[0] / len(spans))
-        return (span[0], v) if v is not None else None
+            progress(done[0] / len(spans))
+        return (at, v) if v is not None else None
 
     with ThreadPoolExecutor(3) as ex:
         windows = [w for w in ex.map(one, spans) if w]
-    if not windows:
-        raise RuntimeError("couldn't hear anything in the video")
-    scale, a, b, z = find_sync(windows, cues, lambda i, n: progress and progress(0.85 + 0.15 * i / n))
-    if z < 1.3:
-        log(f"subtitle sync: no clear match (score {z:.2f})")
+    if stop and stop():
+        raise RuntimeError("stopped")
+    if len(windows) < (len(spans) + 1) // 2:    # most stretches unreadable: don't guess
+        raise RuntimeError(f"couldn't listen to the video ({errors[-1][:90]})" if errors
+                           else "couldn't hear anything in the video")
+    cut = []
+    for t0, v in windows:
+        k = max(1, int(np.ceil(len(v) / (250 * SYNC_FPS))))
+        step = len(v) // k
+        for i in range(k):
+            piece = v[i * step:(i + 1) * step if i < k - 1 else len(v)]
+            if piece.std() > 1e-6:
+                cut.append((t0 + i * step / SYNC_FPS, (piece - piece.mean()) / piece.std()))
+    return cut
+
+
+# ---------------------------------------------------------------------------- what is being said
+# Timing alone can't tell a full transcript from a shortened one: both light up when people
+# talk. So a few minutes of the movie are also run through speech recognition (Whisper, on this
+# computer: nothing is uploaded, no account), and the subtitle files are compared with the words.
+
+WORDS_TOTAL = 450.0         # how much of the movie is run through it, all stretches together (seconds)
+WHISPER = {"model": None, "failed": False}
+WHISPER_LOCK = threading.Lock()
+
+
+def say_words(text):
+    """Text -> plain lower-case words, accents and punctuation dropped, for comparing."""
+    return title_key(re.sub(r"['’`]", "", TAG_RE.sub("", text))).split()
+
+
+def hear_words(sounds):
+    """The words spoken in [(start time, 16 kHz samples)]: {lang, spans, words: [(start, end, word)]},
+    or None when speech recognition isn't installed or can't run (it's a bonus, not a must)."""
+    with WHISPER_LOCK:
+        if WHISPER["failed"] or not sounds:
+            return None
+        try:
+            import numpy as np
+            if not WHISPER["model"]:
+                os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")   # no console to draw them on
+                from faster_whisper import WhisperModel
+                # the first time, this downloads the model (about 150 MB)
+                WHISPER["model"] = WhisperModel("base", device="cpu", compute_type="int8",
+                                                cpu_threads=max(2, (os.cpu_count() or 4) // 2))
+            got = []
+            for t0, pcm in sorted(sounds, key=lambda x: x[0]):
+                segs, info = WHISPER["model"].transcribe(
+                    pcm.astype(np.float32) / 32768, beam_size=1, word_timestamps=True, vad_filter=True,
+                    condition_on_previous_text=False)
+                words = [(t0 + w.start, t0 + w.end, x) for sg in segs for w in (sg.words or [])
+                         for x in say_words(w.word)]
+                got.append((info.language, (t0, t0 + len(pcm) / 16000), words))
+        except ImportError:
+            WHISPER["failed"] = True
+            log("subtitles: speech recognition isn't installed (pip install faster-whisper): "
+                "judging files by their timing only")
+            return None
+        except Exception as e:
+            log(f"subtitles: speech recognition didn't work: {str(e)[:120]}")
+            return None
+    count = {}
+    for lang, _, words in got:
+        count[lang] = count.get(lang, 0) + len(words)
+    lang = max(count, key=count.get)
+    got = [g for g in got if g[0] == lang]        # (a scene in another language says nothing)
+    words = [w for g in got for w in g[2]]
+    if len(words) < 60:
+        return None                               # hardly any talking: can't judge by it
+    log(f"subtitles: heard {len(words)} words, spoken language: {lang}")
+    return {"lang": lang, "spans": [g[1] for g in got], "words": words}
+
+
+def word_fit(cues, said):
+    """How well (synced) subtitles in the spoken language say what is said: (score 0-1, share of
+    the spoken words that are in them). Missing words and extra words both cost."""
+    from difflib import SequenceMatcher
+    same = heard = written = 0
+    for t0, t1 in said["spans"]:
+        a = [w for x, y, w in said["words"] if t0 <= x < t1]
+        b = [w for x, y, text in cues if y > t0 and x < t1 for w in say_words(text)]
+        same += sum(m.size for m in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+        heard += len(a)
+        written += len(b)
+    return (2 * same / max(1, heard + written), same / max(1, heard))
+
+
+def time_fit(cues, said):
+    """The same for subtitles in another language than the one spoken, where words can't be
+    compared: are lines on screen when someone talks, and only then? (0-1)"""
+    import numpy as np
+    hit = talk = shown = 0
+    for t0, t1 in said["spans"]:
+        n = int((t1 - t0) * 10)
+        v, g = np.zeros(n, bool), np.zeros(n, bool)
+        for lines, out, pad in ((said["words"], v, 0.3), (cues, g, 0.0)):
+            for x, y, _ in lines:
+                if y > t0 and x < t1:
+                    out[max(0, int((x - pad - t0) * 10)):max(0, int((y + pad - t0) * 10))] = True
+        hit += int((v & g).sum())
+        talk += int(v.sum())
+        shown += int(g.sum())
+    return 2 * hit / max(1, talk + shown)
+
+
+def sync_match(heard, cues, progress=None):
+    """Fit subtitle lines [(start, end, text)] to what sync_listen heard. Returns find_sync's
+    answer, or raises when there's no sure one."""
+    said = [c for c in cues if spoken(c[2])]
+    if len(said) < max(10, len(cues) * 0.3):
+        said = cues        # (nearly) all "noise" lines: an odd file, use what there is
+    if len(said) < 10:
+        raise RuntimeError("that track has too few lines to line up")
+    r = find_sync(heard, said, progress)
+    log(f"subtitle sync: score {r['score']:.2f}, {r['agree']} of {r['usable']} stretches agree, "
+        f"{r['differ']} differ")
+    # Sure when the overall match stands out, or when two stretches each found the very same
+    # answer by themselves.
+    if not (r["score"] >= 1.3 or r["agree"] >= 2):
         raise RuntimeError("couldn't match these subtitles to the speech (are they for this video?)")
+    if r["differ"] > r["agree"]:
+        raise RuntimeError("these subtitles fit only part of this video (they look made for a "
+                           "different cut of it), so one timing can't fix them")
+    return r
+
+
+def sync_apply(cues, r, duration=0):
+    """The lines moved to where the answer r says they belong, and a report of what changed."""
+    scale, a, b = r["scale"], r["a"], r["b"]
 
     def fix(t):
         t = t * scale
         return t + a + b * t
 
     out = [(fix(x), fix(y), text) for x, y, text in cues]
-    mid = (media.get("duration") or cues[-1][1]) / 2
+    mid = (duration or cues[-1][1]) / 2
     shift = fix(mid) - mid
-    report = {"shift": round(shift, 2), "stretch": round(scale * (1 + b), 5), "sure": round(z, 1)}
-    log(f"subtitle sync: shift {shift:+.2f}s at the middle, stretch {scale * (1 + b):.5f}, "
-        f"confidence {z:.1f}")
+    report = {"shift": round(shift, 2), "stretch": round(scale * (1 + b), 5), "sure": round(r["score"], 1),
+              "agree": r["agree"], "usable": r["usable"], "differ": r["differ"]}
+    log(f"subtitle sync: shift {shift:+.2f}s at the middle, stretch {scale * (1 + b):.5f}")
     return out, report
+
+
+HEARD = {}          # video -> what listen() found (the last few videos)
+LISTEN_LOCK = threading.Lock()
+
+
+def listen(media, local=None, progress=None, stop=None, words=False):
+    """Listen to the video once and remember it, so another track or language takes seconds:
+    {speech: for sync_match, said: from hear_words (when words=True)}."""
+    with LISTEN_LOCK:
+        h = HEARD.get(media["key"])
+        if not h:
+            sounds = []
+            h = {"speech": sync_listen(media, local, progress, stop, sounds), "sounds": sounds}
+            while len(HEARD) >= 3:
+                HEARD.pop(next(iter(HEARD)))
+            HEARD[media["key"]] = h
+        if words and "said" not in h:
+            h["said"] = hear_words(h["sounds"])
+            h["sounds"] = []
+        return h
+
+
+def auto_sync(media, sub, local=None, progress=None):
+    """Work out the timing of a subtitle track from the movie's sound. Returns (cues, report)."""
+    cues = sorted(raw_cues(sub))
+    key = (media.get("key"), sub.get("url") or hashlib.md5((sub.get("text") or "").encode()).hexdigest())
+    r = SYNC_CACHE.get(key)
+    if not r:
+        heard = listen(media, local, lambda f: progress and progress(0.85 * f))["speech"]
+        r = SYNC_CACHE[key] = sync_match(heard, cues, lambda i, n: progress and progress(0.85 + 0.15 * i / n))
+    return sync_apply(cues, r, media.get("duration") or 0)
+
+
+# ---------------------------------------------------------------------------- finding subtitles
+# Works out which movie or episode a video is from its title, fetches subtitles for it from
+# free sources that need no account, lines each file up with the speech, and keeps the one that
+# matches what is said best.
+
+SUB_LANGS = {"en": "English", "fr": "French"}
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0 Safari/537.36")
+YIFY = "https://yifysubtitles.ch"
+GESTDOWN = "https://api.gestdown.info"
+# Release tags: what follows one is never part of the title ("The.Matrix.1999.1080p.BluRay.x264")
+TITLE_TECH = re.compile(r"\b(2160p|1080p|720p|480p|360p|4k|uhd|blu-?ray|b[rd]rip|web-?dl|webrip|hdrip|dvdrip|"
+                        r"hdtv|hdcam|x26[45]|h\.?26[45]|hevc|10bit|vostfr|multi-?subs?)\b", re.I)
+# Things sites write around a title. Whole phrases only: single words like "free" and "movie"
+# are in real titles too (Free Solo, Movie 43), so those are settled by the lookup instead.
+TITLE_JUNK = re.compile(r"\b(full (movie|film|episode)s?|watch (it )?online|online (for )?free|for free|"
+                        r"free online|eng(lish)? sub(title)?s?|with subtitles|sub(bed|titled)|dubbed|"
+                        r"official (trailer|video)|in hd|hd quality)\b", re.I)
+
+
+def title_key(t):
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode()   # é -> e
+    return re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+
+
+def parse_title(raw):
+    """A page or video title -> what to look up: {query, year, season, episode, also}.
+    `also`: other ways to read it, for when the lookup doesn't know the first."""
+    t = re.sub(r"\.(mkv|mp4|avi|m3u8|webm)\b", " ", raw or "", flags=re.I)
+    if t.count(".") + t.count("_") > 2 and " " not in t.strip():
+        t = re.sub(r"[._]+", " ", t)                    # Some.Movie.2010.1080p
+    season = episode = None
+    m = (re.search(r"\bS(\d{1,2})\s*[.:x-]?\s*E(\d{1,3})\b", t, re.I)
+         or re.search(r"\bseason\s*(\d{1,2})\b.{0,25}?\bepisode\s*(\d{1,3})\b", t, re.I)
+         or re.search(r"\b(\d{1,2})x(\d{2,3})\b", t))
+    cut = False
+    if m:
+        season, episode = int(m.group(1)), int(m.group(2))
+        cut = bool(title_key(t[:m.start()]))
+        t = t[:m.start()] if cut else t[m.end():]
+    m = TITLE_TECH.search(t)
+    if m and title_key(t[:m.start()]):
+        t = t[:m.start()]
+    # The year: in brackets it's surely one. Bare, it may be part of the title (Blade Runner
+    # 2049, Wonder Woman 1984): both readings are kept.
+    year, also = None, []
+    this_year = time.localtime().tm_year
+    m = re.search(r"[(\[]\s*((?:19|20)\d\d)\s*[)\]]", t)
+    if m and title_key(t[:m.start()]):
+        year, t, cut = int(m.group(1)), t[:m.start()], True
+    else:
+        m = next((x for x in re.finditer(r"(?<![\d.])((?:19|20)\d\d)(?!\d)", t)
+                  if 1920 <= int(x.group(1)) <= this_year + 1 and title_key(t[:x.start()])), None)
+        if m:
+            also.append(t[:m.end()])
+            year, t, cut = int(m.group(1)), t[:m.start()], True
+
+    def clean(x):
+        x = TITLE_JUNK.sub(" ", re.sub(r"[\[\](){}]", " ", x))
+        # "Site name | Title" / "Title - Site": the piece next to the year or episode number
+        # when there was one, otherwise the longest
+        parts = [y.strip(" -–—|:•·,") for y in re.split(r"\s+[|•·–—-]\s+|\s*\|\s*", x)]
+        parts = [y for y in parts if title_key(y)]
+        if not parts:
+            return ""
+        best = parts[-1] if cut else max(parts, key=lambda y: len(title_key(y)))
+        return re.sub(r"\s+", " ", best).strip()
+
+    query = clean(t)
+    more = [clean(x) for x in also]
+    # "Watch X": with and without the first word ("Watch Free Guy" / "Watch Dogs")
+    for q in [query] + more[:]:
+        w = q.split()
+        if len(w) > 1 and w[0].lower() in ("watch", "regarder", "voir", "stream"):
+            more.append(" ".join(w[1:]))
+    return {"query": query, "year": year, "season": season, "episode": episode,
+            "also": [q for q in dict.fromkeys(more) if q and q != query]}
+
+
+def identify(raw, page=""):
+    """Which movie or show is this? {imdb, title, year, kind: movie|show, season, episode} or
+    None. raw: the page's or video's title; page: its address (often has the title in it too)."""
+    from difflib import SequenceMatcher
+    tries = [parse_title(raw)]
+    slug = urllib.parse.unquote(urllib.parse.urlparse(page or "").path)
+    slug = re.sub(r"[-_+/.]+", " ", re.sub(r"\.(html?|php|aspx?)$", "", slug)).strip()
+    if title_key(slug):
+        tries.append(parse_title(slug))
+    guess = None
+    for q in tries:
+        readings = [(q["query"], q["year"])] + [(x, q["year"] if x in q["query"] or q["query"] in x and len(x) < len(q["query"]) else None)
+                                               for x in q["also"]]
+        best = None
+        for text, year in readings:
+            words = text.split()
+            for n in range(len(words), max(0, len(words) - 4), -1):    # a site's name may trail the title
+                query = " ".join(words[:n])
+                if len(title_key(query)) < 2:
+                    break
+                try:
+                    url = f"https://v3.sg.media-imdb.com/suggestion/x/{urllib.parse.quote(title_key(query))}.json"
+                    hits = json.loads(http_get(url, headers={"User-Agent": BROWSER_UA}, timeout=10)).get("d") or []
+                except Exception as e:
+                    log(f"title lookup failed: {str(e)[:80]}")
+                    return None
+                first = None
+                for h in hits:
+                    kind = {"movie": "movie", "tvMovie": "movie", "video": "movie", "short": "movie",
+                            "tvSeries": "show", "tvMiniSeries": "show"}.get(h.get("qid"))
+                    if not kind or not re.fullmatch(r"tt\d+", str(h.get("id", ""))):
+                        continue
+                    if (kind == "show") != bool(q["season"]):
+                        continue
+                    first = first or (h, kind)
+                    score = SequenceMatcher(None, title_key(h.get("l")), title_key(query)).ratio()
+                    if year and h.get("y") and kind == "movie":
+                        score += 0.15 if abs(h["y"] - year) <= 1 else -0.3
+                    score -= 0.02 * (len(words) - n)        # the whole title read beats a shortened one
+                    if not best or score > best[0]:
+                        best = (score, h, kind)
+                if first and not guess and n == len(words) >= 3 and text == q["query"]:
+                    guess = first + (q,)
+                if best and best[0] >= 0.9 and n < len(words):
+                    break                                   # found by dropping trailing words: enough
+        if best and best[0] >= 0.9:
+            _, h, kind = best
+            return {"imdb": h["id"], "title": h.get("l") or q["query"], "year": h.get("y"), "kind": kind,
+                    "season": q["season"], "episode": q["episode"]}
+    if guess:
+        # No title like it, but the lookup knows titles by their other names too (a film's
+        # French title): trust its first answer for a long, specific title. A wrong guess costs
+        # little: subtitles that don't match the speech are never used.
+        h, kind, q = guess
+        return {"imdb": h["id"], "title": h.get("l") or q["query"], "year": h.get("y"), "kind": kind,
+                "season": q["season"], "episode": q["episode"]}
+    return None
+
+
+def sub_text(raw):
+    """Subtitle file bytes -> text (older files are rarely UTF-8, French ones especially)."""
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+
+
+def yify_subtitles(info, lang):
+    """Movie subtitles from YIFY Subtitles: [(label, download function)], best rated first."""
+    page = http_get(f"{YIFY}/movie-imdb/{info['imdb']}", headers={"User-Agent": BROWSER_UA}, timeout=15)
+    page = page.decode("utf-8", "replace")
+    found = []
+    for row in re.findall(r'<tr data-id="\d+">(.*?)</tr>', page, re.S):
+        language = re.search(r'sub-lang">\s*([^<]+)', row)
+        link = re.search(r'href="(/subtitles/[^"]+)"', row)
+        rating = re.search(r'label[^>]*>\s*(-?\d+)', row)
+        if not (language and link) or language.group(1).strip().lower() != SUB_LANGS[lang].lower():
+            continue
+
+        def get(path=link.group(1)):
+            import io
+            import zipfile
+            data = http_get(f"{YIFY}{path.replace('/subtitles/', '/subtitle/', 1)}.zip", timeout=20,
+                            headers={"User-Agent": BROWSER_UA, "Referer": YIFY + path})
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                files = [f for f in z.infolist() if f.filename.lower().endswith((".srt", ".vtt", ".ass", ".ssa"))
+                         and f.file_size < 5_000_000]      # a subtitle file is never that big
+                return sub_text(z.read(files[0]))
+        found.append((int(rating.group(1)) if rating else 0, get))
+    found.sort(key=lambda x: -x[0])
+    return [(f"{SUB_LANGS[lang]} (found for you)", get) for _, get in found]
+
+
+def gestdown_subtitles(info, lang):
+    """Episode subtitles from Gestdown (an open mirror of Addic7ed), most downloaded first."""
+    if not (info["season"] and info["episode"]):
+        return []
+    hdr = {"User-Agent": BROWSER_UA}
+    shows = json.loads(http_get(f"{GESTDOWN}/shows/search/{urllib.parse.quote(info['title'], safe='')}",
+                                headers=hdr, timeout=15)).get("shows") or []
+    from difflib import SequenceMatcher
+    shows.sort(key=lambda x: -SequenceMatcher(None, title_key(x.get("name")), title_key(info["title"])).ratio())
+    if not shows:
+        return []
+    url = f"{GESTDOWN}/subtitles/get/{shows[0]['id']}/{info['season']}/{info['episode']}/{lang}"
+    subs = json.loads(http_get(url, headers=hdr, timeout=15)).get("matchingSubtitles") or []
+    subs = sorted((x for x in subs if x.get("completed") and x.get("downloadUri")),
+                  key=lambda x: -(x.get("downloadCount") or 0))
+    return [(f"{SUB_LANGS[lang]} (found for you)",
+             lambda uri=x["downloadUri"]: sub_text(http_get(GESTDOWN + uri, headers=hdr, timeout=20)))
+            for x in subs]
+
+
+OPENSUBS = "https://rest.opensubtitles.org"
+
+
+def opensubtitles_subtitles(info, lang):
+    """Movie or episode subtitles from OpenSubtitles' open search, most downloaded first."""
+    code = {"en": "eng", "fr": "fre"}[lang]
+    hdr = {"User-Agent": "TemporaryUserAgent", "X-User-Agent": "TemporaryUserAgent"}
+    path = f"imdbid-{int(info['imdb'][2:])}/sublanguageid-{code}"
+    if info["kind"] == "show":
+        if not (info["season"] and info["episode"]):
+            return []
+        path = f"episode-{info['episode']}/imdbid-{int(info['imdb'][2:])}/season-{info['season']}/sublanguageid-{code}"
+    rows = json.loads(http_get(f"{OPENSUBS}/search/{path}", headers=hdr, timeout=15))
+    rows = [x for x in rows if isinstance(x, dict) and str(x.get("SubFormat", "")).lower() in ("srt", "vtt", "ass", "ssa")
+            and str(x.get("SubDownloadLink", "")).startswith("https://") and x.get("SubBad") != "1"]
+    rows.sort(key=lambda x: -int(x.get("SubDownloadsCnt") or 0))
+
+    def get(url):
+        import gzip
+        import io
+        with gzip.GzipFile(fileobj=io.BytesIO(http_get(url, headers=hdr, timeout=20))) as z:
+            return sub_text(z.read(5_000_000))        # a subtitle file is never bigger than that
+    return [(f"{SUB_LANGS[lang]} (found for you)", lambda url=x["SubDownloadLink"]: get(url)) for x in rows]
+
+
+def subtitle_candidates(info, lang):
+    """Every subtitle file the sites have for it, the likeliest first. More than one site is
+    asked: each has films the other lacks, and one being down mustn't mean no subtitles."""
+    first = gestdown_subtitles if info["kind"] == "show" else yify_subtitles
+    found, failed = [], []
+    for site in (first, opensubtitles_subtitles):
+        try:
+            found.append(site(info, lang)[:8])
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                failed.append(f"error {e.code}")
+        except Exception as e:
+            failed.append(str(e)[:60])
+    # taking turns between the sites: the top of each list first
+    files = [g[i] for i in range(8) for g in found if i < len(g)]
+    if not files and len(failed) == 2:
+        raise RuntimeError(f"the subtitle sites didn't answer ({failed[0]})")
+    return files
+
+
+FOUND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "found_subtitles")
+
+
+def find_subtitles(media, lang, prep, local=None, another=False):
+    """Find subtitles in `lang` for this video and line them up with it. Returns a track
+    {label, text, ...}; raises RuntimeError saying (in plain words) why there isn't one.
+    another: not the one picked last time, the next best.
+    prep: the progress shown on screen ({step, progress, detail, skip})."""
+    def stage(i, detail=""):
+        if prep.get("skip"):
+            raise RuntimeError("skipped")
+        prep.update(step=i, progress=0.0, detail=detail)
+
+    stage(1)
+    info = identify(media.get("title") or "", media.get("page") or "")
+    if not info:
+        raise RuntimeError("couldn't tell which movie or show this is from its title")
+    name = info["title"] + (f" S{info['season']:02d}E{info['episode']:02d}" if info["season"] else
+                            f" ({info['year']})" if info["year"] else "")
+    prep["found"] = name
+    log(f"subtitles: this is {name} [{info['imdb']}]")
+    if info["kind"] == "show" and not info["episode"]:
+        raise RuntimeError(f"couldn't tell which episode of {info['title']} this is")
+    # the same movie at the same length, done before: use that
+    os.makedirs(FOUND_DIR, exist_ok=True)
+    saved = os.path.join(FOUND_DIR, f"{info['imdb']}-{info['season'] or 0}-{info['episode'] or 0}-{lang}-"
+                                    f"{int(media.get('duration') or 0)}.json")
+    try:
+        with open(saved, encoding="utf-8") as f:
+            best = json.load(f)
+        return found_track(saved, best, lang, another)
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    stage(2, name)
+    found = subtitle_candidates(info, lang)
+    if not found:
+        raise RuntimeError(f"no {SUB_LANGS[lang]} subtitles found for {name}")
+    with ThreadPoolExecutor(4) as ex:
+        files = list(ex.map(lambda x: usable_file(x[1], media.get("duration") or 0), found))
+    seen, good = set(), []
+    for cues in files:          # the same file is often on both sites, or there twice
+        sig = cues and hashlib.md5(repr([(round(a), t) for a, _, t in cues]).encode()).hexdigest()
+        if cues and sig not in seen:
+            seen.add(sig)
+            good.append(cues)
+    if not good:
+        raise RuntimeError(f"the {SUB_LANGS[lang]} subtitles found for {name} cover only part of the video")
+    stage(3, "Listening to the video...")
+    heard = listen(media, local, lambda f: prep.update(
+        progress=0.6 * f, detail="Understanding what's said..." if f >= 1 else "Listening to the video..."),
+        lambda: prep.get("skip"), words=True)
+    said, ranked = heard["said"], []
+    for n, cues in enumerate(good):
+        if prep.get("skip"):
+            raise RuntimeError("skipped")
+        prep.update(progress=0.75 + 0.25 * n / len(good), detail=f"Comparing subtitle file {n + 1} of {len(good)}")
+        try:
+            out, rep = sync_apply(cues, sync_match(heard["speech"], cues), media.get("duration") or 0)
+        except Exception as e:
+            log(f"subtitles: file {n + 1} of {len(good)} not usable: {str(e)[:100]}")
+            continue
+        ranked.append(dict(rate_file(out, rep, said, lang), cues=out, warn=bool(rep["differ"])))
+        log(f"subtitles: file {n + 1} of {len(good)}: " + ", ".join(
+            f"{k} {v:.2f}" for k, v in ranked[-1].items() if isinstance(v, float)))
+    # In the spoken language the words must be the ones that are said
+    if said and said["lang"] == lang:
+        ranked = [x for x in ranked if x["fit"] >= 0.3]
+    if not ranked:
+        raise RuntimeError(f"found {len(good)} {SUB_LANGS[lang]} subtitle file{'s' * (len(good) > 1)} for {name}, "
+                           "but none matched this video's speech")
+    most = max(x["full"] for x in ranked) or 1
+    if not (said and said["lang"] == lang):      # words not compared: lean towards the fuller text
+        for x in ranked:
+            x["fit"] += 0.15 * x["full"] / most
+    ranked.sort(key=lambda x: (x["warn"], -x["fit"]))   # made for another cut: only if there's nothing else
+    keep = []
+    for x in ranked:       # "try another" must give something else, not a copy with a comma moved
+        if len(keep) < 5 and not any(alike(x["cues"], k["cues"]) for k in keep):
+            keep.append(x)
+    best = {"pick": 0, "files": [{"text": cues_to_srt(x["cues"]), "fit": round(x["fit"], 3), "warn": x["warn"]}
+                                 for x in keep]}
+    return found_track(saved, best, lang, False)
+
+
+def alike(a, b):
+    """Are two synced files the same subtitles, give or take a few words and a blink?"""
+    from collections import Counter
+    x, y = (Counter(w for _, _, t in c for w in say_words(t)) for c in (a, b))
+    if sum((x & y).values()) < 0.97 * max(sum(x.values()), sum(y.values()), 1):
+        return False
+    at = [c[0] for c in b]
+    gaps = []
+    for t, _, _ in a:
+        i = bisect.bisect_left(at, t)
+        gaps.append(min(abs(t - z) for z in at[max(0, i - 1):i + 1]))
+    return sorted(gaps)[len(gaps) // 2] < 0.3
+
+
+def found_track(saved, best, lang, another):
+    """The track to show from the ranked files of a video. another: move on to the next one (and
+    remember that, for next time)."""
+    if another:
+        best["pick"] = (best["pick"] + 1) % len(best["files"])
+    f = best["files"][best["pick"]]
+    with open(saved, "w", encoding="utf-8") as out:
+        json.dump(best, out, ensure_ascii=False)
+    return {"label": f"{SUB_LANGS[lang]} · found & synced", "text": f["text"], "lang": lang, "synced": True,
+            "found": lang, "nth": best["pick"] + 1, "of": len(best["files"]), "warn": f["warn"]}
+
+
+AD_RE = re.compile(r"opensubtitles|osdb\.link|yifysubtitles|yts\.|addic7ed|subscene|podnapisi|www\.|https?://|"
+                   r"advertise your product|become vip|\b(subtitles?|sous-titres?|subs|sync(ed|hroni[sz]ed)?|"
+                   r"synchro|corrected|corrections?|ripped|encoded|transcript)( (and|&|et) \w+)? *(by|par|:)", re.I)
+
+
+def tidy_cues(cues):
+    """A downloaded file without what isn't dialogue: adverts and credits of whoever made the
+    file, sound descriptions ("[door slams]") and speaker names ("JOHN: ")."""
+    out = []
+    for a, b, text in cues:
+        if AD_RE.search(TAG_RE.sub("", text)):
+            continue
+        text = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", text)
+        lines = []
+        for line in text.split("\n"):
+            line = re.sub(r"^(\W*)[A-Z][A-Z0-9 .'#-]+:(?=\s|$)", r"\1", line)
+            line = re.sub(r"\s+", " ", line).strip()
+            if re.search(r"\w|♪|\?|!", TAG_RE.sub("", line)):
+                lines.append(line)
+        if lines:
+            out.append((a, b, "\n".join(lines)))
+    return out
+
+
+def usable_file(get, duration):
+    """Download one subtitle file: its lines, or None when it's broken or not the whole dialogue."""
+    try:
+        cues = sorted(tidy_cues(parse_cues(get() or "")))
+    except Exception as e:
+        log(f"subtitles: a file couldn't be read: {str(e)[:80]}")
+        return None
+    if len(cues) < max(10, duration / 60) or (duration and cues[-1][1] - cues[0][0] < duration * 0.4):
+        return None     # only the signs, the songs or the foreign lines, or half a film
+    return cues
+
+
+def rate_file(cues, rep, said, lang):
+    """How good a synced file is: {fit: 0-1 (see word_fit, time_fit), full: how many words it has}."""
+    full = float(sum(len(say_words(t)) for _, _, t in cues))
+    if said and said["lang"] == lang:
+        fit, share = word_fit(cues, said)
+        return {"fit": fit, "spoken": share, "full": full}
+    if said:
+        return {"fit": time_fit(cues, said), "full": full}
+    return {"fit": rep["agree"] / max(1, rep["usable"]), "full": full}
 
 
 def cues_to_srt(cues):
@@ -1424,6 +2138,9 @@ class Device:
         self.busy = None
         self.notice = None
         self.sync = None          # subtitle auto-sync job: {state, progress, msg}
+        self.find = None          # finding subtitles while a video plays: {key, lang, state, progress, msg}
+        self.prep = None          # getting subtitles ready before a cast: {lang, step, progress, ...}
+        self.alert = None         # something to tell whoever is watching the app: {id, msg, kind}
 
     @property
     def name(self):
@@ -1458,9 +2175,21 @@ class Device:
         self.offset = 0.0
         release_session(prev)
 
+    def tell(self, msg, kind="err"):
+        self.alert = {"id": uuid.uuid4().hex[:8], "msg": msg, "kind": kind, "at": time.time()}
+
+    def news(self):
+        """What there is to tell right now (alerts are only worth showing for half a minute)."""
+        a = self.alert
+        return a if a and time.time() - a["at"] < 30 else None
+
+    def prep_view(self):
+        p = self.prep
+        return p and {k: p.get(k) for k in ("lang", "step", "progress", "detail", "found", "title", "thumb")}
+
     def player(self):
         if not self.media:
-            return {"busy": self.busy} if self.busy else None
+            return {"busy": self.busy, "prep": self.prep_view()} if self.busy else None
         m = self.media
         st = {"title": m["title"], "thumb": m["thumb"], "site": m["site"], "quality": m["quality"],
               "duration": m["duration"], "live": m["is_live"], "busy": self.busy, "mode": self.mode,
@@ -1472,8 +2201,17 @@ class Device:
               "subs_ok": self.mode in ("file", "hls", "channel") and not m["is_live"],
               "live_subs": self.mode == "channel",   # subtitle changes apply instantly (no restart)
               "sub_style": dict(SUB_STYLE, **(m.get("sub_style") or {})),
-              "sync": {k: v for k, v in self.sync.items() if k != "key"}
-              if self.sync and self.sync.get("key") == m["key"] else None}
+              "sync": {k: v for k, v in dict(self.sync).items() if k not in ("key", "sub")}
+              if self.sync and self.sync.get("key") == m["key"] else None,
+              "prep": self.prep_view()}
+        subs = m.get("subtitles") or []
+        # one button per language: the index of its track, or -1 (not looked for yet)
+        st["finds"] = [{"lang": k, "name": v, "index": next((i for i, x in enumerate(subs) if x.get("found") == k), -1)}
+                       for k, v in SUB_LANGS.items()] if st["subs_ok"] else []
+        cur = subs[m["sub"]] if sub_on(m) else {}
+        st["pick"] = {"lang": cur["found"], "nth": cur["nth"], "of": cur["of"]} if cur.get("found") else None
+        st["find"] = {k: v for k, v in dict(self.find).items() if k in ("lang", "state", "progress", "msg")} \
+            if self.find and self.find["key"] == m["key"] else None
         if self.session and self.session.sub_error:
             st["notice"] = self.session.sub_error
         try:
@@ -1482,47 +2220,116 @@ class Device:
             st.update({"state": "unknown", "position": 0, "error": str(e)[:120]})
         return st
 
-    def start_sync(self):
-        """Line the current subtitle track up with the movie's speech (in the background)."""
+    def local_copy(self):
+        """A finished plain copy of the video on this laptop, if any: far quicker to listen to."""
+        s = self.session
+        return s.ts if (s and not s.closed and s.done and not s.vbitrate and len(s.parts) == 1
+                        and not s.base and os.path.exists(s.ts)) else None
+
+    def put_track(self, track, style):
+        """Show a track, in place of the one with the same name if there is one."""
+        subs = [x for x in self.media["subtitles"] if x.get("label") != track["label"]]
+        if len(subs) != len(self.media["subtitles"]):
+            cur = self.media["subtitles"][self.media["sub"]] if sub_on(self.media) else None
+            self.media = dict(self.media, subtitles=subs, sub=subs.index(cur) if cur in subs else -1)
+        self.switch_subtitles(-1, extra=track, style=style)
+
+    def start_find(self, lang, another=False):
+        """Find subtitles in a language for what's playing, line them up and show them."""
+        if lang not in SUB_LANGS:
+            raise RuntimeError("Unknown language.")
+        m, old = self.media, self.find
+        if old and old["state"] == "running" and old["key"] == m["key"]:
+            if old["lang"] == lang:
+                return
+            old["skip"] = True
+        job = self.find = {"key": m["key"], "lang": lang, "state": "running", "progress": 0.0, "step": 0,
+                           "detail": "", "msg": f"Looking for {SUB_LANGS[lang]} subtitles..."}
+        threading.Thread(target=self._find, args=(job, m, lang, another, self.local_copy()), daemon=True).start()
+
+    def _find(self, job, m, lang, another, local):
+        class Progress(dict):      # find_subtitles' steps, as one progress bar and one line of text
+            def update(self, **kw):
+                dict.update(self, **kw)
+                job["progress"] = round({1: 0.02, 2: 0.06, 3: 0.12 + 0.86 * self.get("progress", 0)}
+                                        .get(self.get("step"), 0), 3)
+                if self.get("step") == 3 and self.get("detail"):
+                    job["msg"] = self["detail"]
+
+            def get(self, k, d=None):
+                return job.get("skip") if k == "skip" else dict.get(self, k, d)
+        try:
+            track = find_subtitles(m, lang, Progress(), local, another)
+            with self.lock:
+                if job.get("skip") or self.find is not job or not self.media or self.media["key"] != m["key"]:
+                    return
+                if self.sync and self.sync.get("state") == "running":
+                    self.sync["stale"] = True
+                    self.sync = None
+                self.put_track(track, dict(SUB_STYLE, **dict(self.media.get("sub_style") or {}, delay=0.0)))
+            job.update(state="done", progress=1.0, warn=track["warn"], msg=(
+                f"{SUB_LANGS[lang]} subtitles are on, lined up with the speech."
+                + (" They look made for a different cut, so some scenes may be off." if track["warn"] else "")))
+        except Exception as e:
+            log(f"finding subtitles failed: {e}")
+            text = str(e)[:200]
+            job.update(state="error", msg=f"{text[:1].upper() + text[1:]}.")
+
+    def start_sync(self, auto=False):
+        """Line the current subtitle track up with the movie's speech (in the background).
+        auto: started by Projecter itself (a subtitle file was just added), not by a click."""
         m = self.media
-        if self.sync and self.sync.get("state") == "running" and self.sync.get("key") == m["key"]:
-            return
         if not sub_on(m):
             raise RuntimeError("Turn on a subtitle track (or add your .srt) first, then auto-sync it.")
         sub = m["subtitles"][m["sub"]]
-        s = self.session
-        # A finished plain copy of the video on this laptop is far quicker to listen to
-        local = s.ts if (s and not s.closed and s.done and not s.vbitrate and len(s.parts) == 1
-                         and not s.base and os.path.exists(s.ts)) else None
-        job = self.sync = {"key": m["key"], "state": "running", "progress": 0.0, "msg": "Listening to the movie..."}
+        old = self.sync
+        if old and old.get("state") == "running" and old.get("key") == m["key"]:
+            if old.get("sub") == sub:
+                return                    # already at it
+            old["stale"] = True           # it's working on a track that isn't the one showing any more
+        local = self.local_copy()
+        job = self.sync = {"key": m["key"], "state": "running", "progress": 0.0, "auto": auto, "sub": sub,
+                           "msg": "Listening to the movie to line the subtitles up..."}
         threading.Thread(target=self._sync, args=(job, m, sub, local), daemon=True).start()
 
     def _sync(self, job, m, sub, local):
         try:
             cues, rep = auto_sync(m, sub, local, progress=lambda f: job.update(progress=round(f, 3)))
-            label = re.sub(r" · synced$", "", sub.get("label") or sub.get("lang") or "Subtitles")[:50] + " · synced"
+            label = re.sub(r" · (found & )?synced$", "", sub.get("label") or sub.get("lang") or "Subtitles")[:50] + " · synced"
             job["msg"] = "Putting the synced subtitles on the TV..."
             with self.lock:
+                if job.get("stale") or self.sync is not job:
+                    return
                 if not self.media or self.media["key"] != m["key"]:
                     raise RuntimeError("the video changed meanwhile")
-                # syncing again replaces the earlier synced copy instead of piling them up
-                subs = [x for x in self.media["subtitles"] if x.get("label") != label]
-                if len(subs) != len(self.media["subtitles"]):
-                    cur = self.media["subtitles"][self.media["sub"]] if sub_on(self.media) else None
-                    self.media = dict(self.media, subtitles=subs, sub=subs.index(cur) if cur in subs else -1)
+                now = self.media["subtitles"][self.media["sub"]] if sub_on(self.media) else None
+                if now != sub:
+                    raise RuntimeError("the subtitles were switched meanwhile")
                 style = dict(SUB_STYLE, **(self.media.get("sub_style") or {}))
-                style["delay"] = 0.0   # the timing is in the new track itself now
-                self.switch_subtitles(-1, extra={"label": label, "text": cues_to_srt(cues)}, style=style)
+                if job["auto"] and not float(style["delay"]) and not rep["differ"] and max(
+                        abs(a[0] - b[0]) for a, b in zip(cues, sorted(raw_cues(sub)))) < 0.12:
+                    sub["synced"] = True       # right already: leave what's on the TV alone
+                else:
+                    style["delay"] = 0.0   # the timing is in the new track itself now
+                    self.put_track({"label": label, "text": cues_to_srt(cues), "lang": sub.get("lang"),
+                                    "synced": True}, style)
             # compared with what was on screen (which included the timing slider)
             sh = rep["shift"] - float(dict(SUB_STYLE, **(m.get("sub_style") or {}))["delay"])
             msg = ("They were already in sync." if abs(sh) < 0.05 else
                    f"Subtitles moved {abs(sh):.2f}s {'later' if sh > 0 else 'earlier'}.")
             if abs(rep["stretch"] - 1) > 0.0005:
                 msg += " Also stretched to the movie's frame rate."
-            job.update(state="done", progress=1.0, msg=msg, report=rep)
+            if rep["differ"]:
+                msg += (" Careful: part of the movie didn't fit (these subtitles look made for a "
+                        "different cut), so some scenes may still be off.")
+            elif rep["agree"] > 1:
+                msg += f" Confirmed at {rep['agree']} separate points in the movie."
+            job.update(state="done", progress=1.0, msg=msg, report=rep, warn=bool(rep["differ"]))
         except Exception as e:
             log(f"subtitle sync failed: {e}")
-            job.update(state="error", msg=f"Auto-sync didn't work: {str(e)[:140]}")
+            text = str(e)[:160]
+            job.update(state="error", msg=f"Auto-sync didn't work: {text[:1].lower() + text[1:]}."
+                       + (" The subtitles are showing with their own timing." if job.get("auto") else ""))
 
     def switch_subtitles(self, index, extra=None, style=None):
         """Turn subtitles off (-1), pick a track, add one (extra = {label, text}), or restyle."""
@@ -1531,7 +2338,7 @@ class Device:
             m["sub_style"] = style
         subs = list(m.get("subtitles") or [])
         if extra:
-            subs.append({"label": (extra.get("label") or "My subtitles")[:60], "text": extra.get("text") or ""})
+            subs.append(new_track(extra))
             index = len(subs) - 1
         if index >= len(subs):
             raise RuntimeError("That subtitle track is gone.")
@@ -1554,7 +2361,8 @@ class Device:
         try:
             self.cast(m, start=pos if pos > 3 else 0)
         finally:
-            self.busy = None
+            # (the next video's subtitles may be getting ready meanwhile: that's still going on)
+            self.busy = "Getting subtitles ready..." if self.prep else None
 
 
 # ---------------------------------------------------------------------------- DLNA (Sanyo etc.)
@@ -1990,7 +2798,7 @@ class RokuDevice(Device):
             m["sub_style"] = style
         subs = list(m.get("subtitles") or [])
         if extra:
-            subs.append({"label": (extra.get("label") or "My subtitles")[:60], "text": extra.get("text") or ""})
+            subs.append(new_track(extra))
             index = len(subs) - 1
         if index >= len(subs):
             raise RuntimeError("That subtitle track is gone.")
@@ -2202,23 +3010,35 @@ def api_state(dev_id):
                 sel.lock.release()
         else:
             last = getattr(sel, "last_player", None) or {}
-            player = dict(last, busy=sel.busy) if (last and not sel.busy) else {"busy": sel.busy or "Working..."}
-    return {"devices": [d.info() for d in devs], "selected": sel and sel.id, "player": player}
+            player = (dict(last, busy=sel.busy) if (last and not sel.busy)
+                      else {"busy": sel.busy or "Working...", "prep": sel.prep_view()})
+    return {"devices": [d.info() for d in devs], "selected": sel and sel.id, "player": player,
+            "alert": sel and sel.news(), "find_subs": find_subs_lang()}
 
 
 def api_cast(data):
     dev = device_or_fail(data.get("device"))
+    prep = dev.prep
+    if prep:      # still getting subtitles ready for the last one: this one takes its place
+        prep.update(skip=True, cancel=True)
+        for _ in range(60):
+            if not dev.prep:
+                break
+            time.sleep(0.1)
     if dev.busy:
         raise RuntimeError(f"{dev.name} is still loading the last video.")
     dev.busy = "Finding the video..."
+    handed_over = False
     try:
         media = dict(resolve_request(data))   # a copy: resolved items are cached and shared
+        media["page"] = data.get("url") or data.get("page") or ""
         # Subtitles the browser extension found on the page come first (they're what the page
         # was showing); then any the stream or site itself lists.
         found = [s for s in (data.get("subtitles") or []) if s.get("url") or s.get("text")][:20]
         media["subtitles"] = found + list(media.get("subtitles") or [])
+        # the look you like carries over; a timing shift belonged to the last video's subtitles
         media["sub_style"] = dict(SUB_STYLE, **{k: float(v) for k, v in (data.get("sub_style") or {}).items()
-                                                 if k in SUB_STYLE})
+                                                 if k in SUB_STYLE and k != "delay"})
         sub = data.get("sub")
         if sub is None:
             sub = next((i for i, s in enumerate(found) if s.get("active")), -1)
@@ -2226,12 +3046,120 @@ def api_cast(data):
         start = float(data.get("start") or 0)
         if media["is_live"] or start < 5 or (media["duration"] and start > media["duration"] - 10):
             start = 0
+        lang = wants_found_subtitles(media)
+        if lang:
+            # Finding and syncing subtitles takes a minute or two: carry on in the background
+            # (the apps show the steps) instead of keeping this request waiting.
+            dev.prep = {"lang": SUB_LANGS[lang], "step": 0, "progress": 0.0, "detail": "",
+                        "title": media["title"], "thumb": media["thumb"]}
+            dev.busy = "Getting subtitles ready..."
+            threading.Thread(target=prepare_and_cast, args=(dev, media, start, lang), daemon=True).start()
+            handed_over = True
+            return {"ok": True, "title": media["title"], "device": dev.name, "preparing": True}
         dev.busy = f"Starting on {dev.name}..."
         with dev.lock:
             dev.cast(media, start)
+            sync_if_needed(dev)
         return {"ok": True, "title": media["title"], "device": dev.name}
     finally:
-        dev.busy = None
+        if not handed_over:
+            dev.busy = None
+
+
+def sync_if_needed(dev):
+    """Line up the track that's on with the speech, by itself, unless that's been done."""
+    m = dev.media
+    if (not m or not sub_on(m) or m["is_live"] or m.get("youtube_id") or dev.mode == "youtube"
+            or (m.get("duration") or 0) < 300 or m["subtitles"][m["sub"]].get("synced")):
+        return
+    try:
+        dev.start_sync(auto=True)
+    except Exception as e:
+        log(f"auto-sync not started: {e}")
+
+
+def find_subs_lang():
+    lang = CONFIG.get("find_subs")
+    return lang if lang in SUB_LANGS else "off"
+
+
+LANG_WORDS = {"en": ("english", "anglais", "eng"), "fr": ("french", "francais", "fra", "fre", "vf", "vostfr")}
+
+
+def sub_language(sub):
+    """'en' / 'fr' when a subtitle track says it's in that language (by its tag or its label)."""
+    tag = title_key(sub.get("lang") or "").replace(" ", "-")
+    words = title_key(sub.get("label") or "").split()
+    for lang, names in LANG_WORDS.items():
+        if tag == lang or tag.startswith(lang + "-") or tag in names or any(w == lang or w in names for w in words):
+            return lang
+    return None
+
+
+def wants_found_subtitles(media):
+    """The language to go and find subtitles in for this video, or None. Only for movies and
+    episodes (long, not live, not YouTube), and only when the page didn't bring its own."""
+    lang = find_subs_lang()
+    if lang == "off" or media["is_live"] or media.get("youtube_id") or (media.get("duration") or 0) < 900:
+        return None
+    if sub_on(media):
+        return None           # the page's own subtitles are on: those are what you chose
+    for i, sub in enumerate(media.get("subtitles") or []):
+        if sub_language(sub) == lang:
+            media["sub"] = i   # the page has that language itself: made for this very video
+            return None
+    return lang
+
+
+def prepare_and_cast(dev, media, start, lang):
+    """Find subtitles for the video and line them up (showing how far along it is), then play.
+    Whatever goes wrong with the subtitles, the video still plays."""
+    prep = dev.prep
+    try:
+        got = {}
+
+        def work():
+            try:
+                got["sub"] = find_subtitles(media, lang, prep)
+            except Exception as e:
+                got["error"] = e
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        while t.is_alive() and not prep.get("skip"):
+            t.join(0.25)          # "skip" doesn't wait for it: it stops by itself at its next step
+        sub = None if prep.get("skip") else got.get("sub")
+        if "error" in got and not prep.get("skip"):
+            log(f"subtitles: {got['error']}")
+            text = str(got["error"])[:200]
+            dev.tell(f"Playing without subtitles: {text[:1].lower() + text[1:]}.")
+        if sub:
+            media["subtitles"] = list(media.get("subtitles") or []) + [new_track(sub)]
+            media["sub"] = len(media["subtitles"]) - 1
+            if sub.get("warn"):
+                dev.tell("Subtitles found, but they look made for a different cut of this video: "
+                         "some scenes may be off.", "warn")
+        if prep.get("cancel"):
+            return
+        prep.update(step=4, progress=1.0, detail="")
+        dev.busy = f"Starting on {dev.name}..."
+        with dev.lock:
+            dev.cast(media, start)
+            sync_if_needed(dev)
+    except Exception as e:
+        log(f"cast failed: {e}")
+        dev.tell(str(e)[:300])
+    finally:
+        with dev.lock:      # (a subtitle change checks dev.prep under this lock: see switch_subtitles)
+            dev.prep = None
+            dev.busy = None
+
+
+def api_settings(data):
+    if "find_subs" in data:
+        CONFIG["find_subs"] = data["find_subs"] if data["find_subs"] in SUB_LANGS else "off"
+        save_config()
+    return {"ok": True, "find_subs": find_subs_lang()}
 
 
 def resolve_request(data):
@@ -2397,6 +3325,13 @@ def media_from_stream(url, headers, page):
 def api_control(data):
     dev = device_or_fail(data.get("device"))
     action, value = data.get("action"), data.get("value")
+    if action in ("skip_subs", "cancel_cast"):   # "just play it" / "never mind": while it's getting them ready
+        prep = dev.prep
+        if prep:
+            prep["skip"] = True
+            if action == "cancel_cast":
+                prep["cancel"] = True
+        return {"ok": True}
     if not dev.lock.acquire(timeout=20):
         raise RuntimeError(f"{dev.name} is busy. Try again in a moment.")
     try:
@@ -2411,17 +3346,28 @@ def control(dev, action, value):
         return {"ok": True}
     if not dev.media:
         raise RuntimeError("Nothing is playing.")
-    if action in ("subs", "subs_add", "subs_style", "subs_sync"):
+    if action in ("subs", "subs_add", "subs_style", "subs_sync", "subs_find"):
         if dev.media["is_live"] or dev.mode == "youtube":
             raise RuntimeError("Subtitles work for videos (not live streams or Roku's YouTube app).")
         if action == "subs_sync":
             dev.start_sync()
+        elif action == "subs_find":
+            dev.start_find((value or {}).get("lang"), bool((value or {}).get("another")))
         elif action == "subs":
+            if dev.find:
+                dev.find["skip"] = True      # chose something else meanwhile
+                if dev.find["state"] == "running":
+                    dev.find = None
             dev.switch_subtitles(int(value))
+            sync_if_needed(dev)
         elif action == "subs_add":
             if not parse_cues((value or {}).get("text") or ""):
                 raise RuntimeError("That file doesn't look like subtitles (.srt or .vtt).")
             dev.switch_subtitles(-1, extra=value)
+            try:
+                dev.start_sync(auto=True)    # your own file: line it up with the speech right away
+            except Exception as e:
+                log(f"auto-sync not started: {e}")
         else:
             style = dict(SUB_STYLE, **{k: float(v) for k, v in (value or {}).items() if k in SUB_STYLE})
             if sub_on(dev.media) or dev.mode == "channel":
@@ -2581,6 +3527,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(api_control(data))
             if u == "/api/device":
                 return self.send_json(api_device(data))
+            if u == "/api/settings":
+                return self.send_json(api_settings(data))
             if u == "/api/scan":
                 scan()
                 return self.send_json({"ok": True})
@@ -2650,6 +3598,8 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "p":
                     text = data.decode("utf-8", "replace").lstrip("﻿")
                     if "#EXTM3U" in text:
+                        if st.get("window") and "#EXT-X-STREAM-INF" not in text and "#EXT-X-ENDLIST" in text:
+                            text, st["window_start"] = trim_playlist(text, *st["window"])   # see read_audio
                         data = rewrite_playlist(pid, final, text).encode()
                 elif kind == "s" and not rng:
                     data = strip_disguise(data)
@@ -2897,6 +3847,29 @@ header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:26p
 .np .sub{color:var(--mute);font-size:13.5px;min-height:20px}
 .np .sub .err{color:var(--bad)}
 .seek{margin-top:auto;padding-top:16px}
+.np.prepping .seek,.np.prepping .ctrls,.np.prepping .subbar,.np.prepping .ccp{display:none}
+.prep{margin-top:18px;padding:16px 18px;border-radius:16px;background:rgba(255,255,255,.045);border:1px solid var(--line)}
+.prep[hidden]{display:none}
+.prep-h{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:15px;font-weight:700}
+.prep-h button{flex:none;padding:7px 14px;border-radius:99px;font-size:12.5px;font-weight:600;background:rgba(255,255,255,.08);color:var(--text)}
+.prep-h button:hover{background:rgba(255,255,255,.15)}
+.steps{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:9px}
+.steps li{display:flex;align-items:center;gap:10px;font-size:13.5px;color:var(--dim);transition:color .2s}
+.steps li i{flex:none;width:18px;height:18px;border-radius:50%;border:2px solid rgba(255,255,255,.16);display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:800}
+.steps li.done{color:var(--mute)}
+.steps li.done i{border-color:transparent;background:rgba(126,226,168,.18);color:#7ee2a8}
+.steps li.now{color:var(--text);font-weight:600}
+.steps li.now i{border-color:rgba(255,255,255,.18);border-top-color:#fff;animation:spin .8s linear infinite}
+.steps li small{font-size:12px;font-weight:500;color:var(--mute)}
+.prepbar{height:5px;margin-top:16px;border-radius:5px;background:rgba(255,255,255,.08);overflow:hidden}
+.prepbar i{display:block;height:100%;width:0;border-radius:5px;background:var(--grad);transition:width .5s ease}
+.prep-f{display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+.findsubs{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px;font-size:13.5px;color:var(--mute)}
+.seg{display:inline-flex;padding:3px;border-radius:99px;background:rgba(255,255,255,.06);border:1px solid var(--line)}
+.seg button{padding:6px 14px;border-radius:99px;font-size:13px;font-weight:600;color:var(--mute);transition:.15s}
+.seg button:hover{color:var(--text)}
+.seg button.sel{background:var(--grad);color:#fff}
+.findsubs small{font-size:12px;color:var(--dim)}
 .track{position:relative;height:22px;cursor:pointer;touch-action:none}
 .track .rail,.track .buf,.track .fill{position:absolute;left:0;top:9px;height:5px;border-radius:9px}
 .track .rail{right:0;background:rgba(255,255,255,.1)}
@@ -2947,6 +3920,16 @@ header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:26p
 .trk{max-width:100%;padding:7px 14px;border-radius:99px;font-size:13px;font-weight:600;background:rgba(255,255,255,.07);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .trk:hover{background:rgba(255,255,255,.13)}
 .trk.sel{background:var(--grad);color:#fff}
+.trk.get{background:none;box-shadow:inset 0 0 0 1.5px rgba(122,92,255,.65);color:#c9bcff}
+.trk.get:hover{background:rgba(122,92,255,.16)}
+.trk.now{opacity:.75;animation:trkpulse 1.4s ease-in-out infinite}
+@keyframes trkpulse{50%{opacity:.4}}
+.find{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin:-4px 0 12px;font-size:12.5px;line-height:1.4;color:var(--mute)}
+.find[hidden],.find button[hidden]{display:none}
+.find.err{color:#fca5a5}
+.find button{padding:5px 12px;border-radius:99px;font-size:12px;font-weight:600;background:rgba(255,255,255,.08);color:var(--text)}
+.find button:hover{background:rgba(255,255,255,.15)}
+#findbar{margin:-4px 0 14px}
 .drop{display:block;padding:18px;border-radius:14px;border:1.5px dashed rgba(255,255,255,.2);text-align:center;font-size:13.5px;color:var(--mute);cursor:pointer;transition:.15s}
 .drop:hover,.drop.over{border-color:var(--a2);background:rgba(122,92,255,.1);color:var(--text)}
 .drop u{color:#b9a8ff;text-decoration:none;font-weight:600}
@@ -2956,16 +3939,35 @@ header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:26p
 .prev-cap{position:absolute;left:50%;transform:translateX(-50%);max-width:92%;padding:.05em .35em;border-radius:3px;
   font-family:Arial,sans-serif;color:#fff;text-align:center;line-height:1.2;white-space:nowrap}
 .sl{display:grid;grid-template-columns:92px 1fr 54px;align-items:center;gap:10px;margin-top:10px;font-size:13px;color:var(--mute)}
-.sl input{width:100%;accent-color:#7a5cff}
+.sl input{width:100%;height:4px;margin:8px 0;-webkit-appearance:none;appearance:none;border-radius:4px;outline:none;cursor:pointer;
+  background:linear-gradient(90deg,#7a5cff var(--p,50%),rgba(255,255,255,.14) var(--p,50%))}
+.sl input::-webkit-slider-thumb{-webkit-appearance:none;width:15px;height:15px;border-radius:50%;background:#fff;box-shadow:0 0 0 4px rgba(122,92,255,.3);transition:box-shadow .15s}
+.sl input:hover::-webkit-slider-thumb,.sl input:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 6px rgba(122,92,255,.45)}
+.sl input::-moz-range-thumb{width:15px;height:15px;border:0;border-radius:50%;background:#fff;box-shadow:0 0 0 4px rgba(122,92,255,.3)}
 .sl b{text-align:right;color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
-.sync{display:flex;align-items:center;gap:12px;margin-top:14px;font-size:12.5px;color:var(--mute)}
-.sync button{flex:none;padding:8px 14px;border-radius:99px;font-size:13px;font-weight:600;background:var(--grad);color:#fff}
+.cch2{margin-top:22px}
+.timing{padding:14px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid var(--line)}
+.sync{display:flex;align-items:center;gap:12px;font-size:12.5px;line-height:1.35;color:var(--mute)}
+.sync button{flex:none;display:flex;align-items:center;gap:7px;padding:9px 16px;border-radius:99px;font-size:13px;font-weight:700;background:var(--grad);color:#fff;transition:.15s}
+.sync button svg{width:15px;height:15px}
+.sync button:hover:not(:disabled){filter:brightness(1.1);transform:translateY(-1px)}
 .sync button:disabled{opacity:.55;cursor:default}
+.sync.run button svg{animation:spin 1.1s linear infinite}
 #syncmsg{min-width:0}
+.sync.ok #syncmsg{color:#7ee2a8}
+.sync.warn #syncmsg{color:#ffd27a}
 .sync.err #syncmsg{color:#ff8f8f}
-.syncbar{height:3px;margin-top:8px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden}
+.syncbar{height:3px;margin-top:10px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden}
 .syncbar[hidden]{display:none}
 .syncbar i{display:block;height:100%;width:0;background:var(--grad);transition:width .4s}
+.tnudge{display:flex;align-items:center;gap:6px;margin-top:14px}
+.tnudge button{flex:1;padding:7px 0;border-radius:9px;font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums;background:rgba(255,255,255,.07);color:var(--text);transition:.12s}
+.tnudge button:hover{background:rgba(255,255,255,.14)}
+.tnudge button:active{transform:scale(.96)}
+.tnudge b{flex:1.2;text-align:center;font-size:15px;font-variant-numeric:tabular-nums}
+.tnudge b small{display:block;font-size:10.5px;font-weight:500;color:var(--mute)}
+.sl.slt{grid-template-columns:auto 1fr auto;margin-top:8px;font-size:11.5px}
+@keyframes spin{to{transform:rotate(360deg)}}
 .ccfoot{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:12px;font-size:12px;color:var(--dim)}
 .ccfoot button{color:#b9a8ff;font-weight:600;font-size:13px}
 .dropall{position:fixed;inset:0;z-index:60;display:none;place-items:center;background:rgba(7,8,12,.75);backdrop-filter:blur(6px);
@@ -3054,6 +4056,12 @@ kbd{font:600 11px Inter;padding:2px 6px;border-radius:5px;background:rgba(255,25
       <div class="kick"><span id="npon">Now playing</span><span class="chip" id="npchip"></span><span class="chip ok" id="npremote" hidden>TV remote works</span></div>
       <div class="ttl" id="npttl"></div>
       <div class="sub" id="npsub"></div>
+      <div class="prep" id="prep" hidden>
+        <div class="prep-h"><span id="preph"></span><button id="prepskip" title="Don't wait for subtitles: start the video now">Skip, just play</button></div>
+        <ol class="steps" id="prepsteps"></ol>
+        <div class="prepbar"><i id="prepfill"></i></div>
+        <div class="prep-f"><span id="prepd"></span><span id="preppct"></span></div>
+      </div>
       <div class="seek">
         <div class="track" id="track"><div class="rail"></div><div class="buf" id="buf"></div><div class="fill" id="fill"></div><div class="knob" id="knob"></div><div class="tip" id="tip"></div></div>
         <div class="times"><span id="tpos">0:00</span><span id="tdur">0:00</span></div>
@@ -3075,19 +4083,30 @@ kbd{font:600 11px Inter;padding:2px 6px;border-radius:5px;background:rgba(255,25
     </div>
     <div class="ccp" id="ccp" hidden>
       <div>
-        <div class="cch">Subtitles</div>
+        <div class="cch">Track</div>
         <div class="tracks" id="tracks"></div>
+        <div class="find" id="find" hidden><span id="findmsg"></span><button id="again" title="Wording or timing not right? Use the next best subtitle file">Not right? Try another</button></div>
+        <div class="syncbar" id="findbar" hidden><i id="findfill"></i></div>
         <label class="drop" id="drop"><input type="file" id="subfile" accept=".srt,.vtt,.ass,.ssa,.txt" hidden><span id="droptxt">Drop an .srt file here (or anywhere on this page) or <u>choose one</u></span></label>
-        <div class="ccfoot"><button id="subreset">Reset look</button><span>The TV updates when you let go of a slider (a quick reload).</span></div>
+        <div class="cch cch2">Timing</div>
+        <div class="timing">
+          <div class="sync" id="sync"><button id="syncbtn" title="Listens to the movie and lines the subtitles up with what's being said"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 4v5h-5"/></svg><span id="synctxt">Auto-sync</span></button><span id="syncmsg"></span></div>
+          <div class="syncbar" id="syncbar" hidden><i id="syncfill"></i></div>
+          <div class="tnudge" id="tnudge" title="Move the subtitles earlier or later by hand">
+            <button data-n="-0.5">−0.5s</button><button data-n="-0.1">−0.1s</button>
+            <b><span data-v="delay"></span><small id="delayhint"></small></b>
+            <button data-n="0.1">+0.1s</button><button data-n="0.5">+0.5s</button>
+          </div>
+          <div class="sl slt"><span>Earlier</span><input type="range" data-k="delay" min="-15" max="15" step="0.1"><span>Later</span></div>
+        </div>
       </div>
       <div>
+        <div class="cch">Look</div>
         <div class="prev" id="prev"><div class="prev-img" id="previmg"></div><span class="prev-cap" id="prevcap">This is how your subtitles will look</span></div>
         <div class="sl"><span>Size</span><input type="range" data-k="size" min="12" max="40" step="1"><b data-v="size"></b></div>
         <div class="sl"><span>Background</span><input type="range" data-k="bg" min="0" max="100" step="5"><b data-v="bg"></b></div>
         <div class="sl"><span>Position</span><input type="range" data-k="pos" min="0" max="100" step="1"><b data-v="pos"></b></div>
-        <div class="sl"><span>Timing</span><input type="range" data-k="delay" min="-15" max="15" step="0.1"><b data-v="delay"></b></div>
-        <div class="sync" id="sync"><button id="syncbtn" title="Listens to the movie and lines the subtitles up with what's being said">Auto-sync</button><span id="syncmsg"></span></div>
-        <div class="syncbar" id="syncbar" hidden><i id="syncfill"></i></div>
+        <div class="ccfoot"><button id="subreset">Reset look</button><span id="cchint"></span></div>
       </div>
     </div>
   </section>
@@ -3102,6 +4121,9 @@ kbd{font:600 11px Inter;padding:2px 6px;border-radius:5px;background:rgba(255,25
       <button type="button" class="btn ghost" id="paste" title="Paste a link from the clipboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/></svg><span class="lbl">Paste</span></button>
       <button class="btn go" id="gobtn"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z"/></svg><span id="golbl">Play</span></button>
     </form>
+    <div class="findsubs"><span>Find subtitles for movies &amp; shows</span>
+      <span class="seg" id="findsubs"><button data-v="off">Off</button><button data-v="en">English</button><button data-v="fr">Français</button></span>
+      <small id="findhint"></small></div>
     <div class="hint"><span><kbd>/</kbd> <b>search</b></span><span><kbd>Space</kbd> <b>play/pause</b></span><span><kbd>←</kbd><kbd>→</kbd> <b>skip 10s</b></span><span><kbd>↑</kbd><kbd>↓</kbd> <b>volume</b></span><span><kbd>M</kbd> <b>mute</b></span></div>
   </section>
 
@@ -3140,6 +4162,36 @@ function toast(msg, kind = '', ms = 4200) {
 
 // ---------------------------------------------------------------- state
 let S = {devices:[], selected:null, player:null};
+let lastAlert;
+
+// ---------------------------------------------------------------- finding subtitles
+const PREP_STEPS = l => ['Finding the video', 'Recognising what it is', `Looking for ${l} subtitles`, 'Lining them up with the speech', 'Starting on the TV'];
+const PREP_AT = [0, .04, .1, .16, .96, 1];     // how far along the bar each step starts
+function renderPrep(pr) {
+  const step = pr.step || 0, labels = PREP_STEPS(pr.lang || '');
+  $('#preph').textContent = `Getting ${pr.lang || ''} subtitles ready`;
+  const sig = step + '|' + (pr.found || '') + '|' + pr.lang;
+  const ol = $('#prepsteps');
+  if (ol.dataset.sig !== sig) {
+    ol.dataset.sig = sig;
+    ol.innerHTML = labels.map((l, i) => `<li class="${i < step ? 'done' : i === step ? 'now' : ''}"><i>${i < step ? '✓' : ''}</i><span>${esc(l)}`
+      + (i === 1 && pr.found && step > 1 ? ` <small>· ${esc(pr.found)}</small>` : '') + '</span></li>').join('');
+  }
+  const pct = Math.round((PREP_AT[step] + (pr.progress || 0) * (PREP_AT[step + 1] - PREP_AT[step])) * 100);
+  $('#prepfill').style.width = pct + '%';
+  $('#preppct').textContent = pct + '%';
+  $('#prepd').textContent = pr.detail || (step === 3 ? 'Listening to the video…' : '');
+}
+$('#prepskip').onclick = () => { $('#prepskip').textContent = 'Skipping…'; control('skip_subs'); };
+function renderFind() {
+  const v = S.find_subs || 'off';
+  document.querySelectorAll('#findsubs button').forEach(b => b.classList.toggle('sel', b.dataset.v === v));
+  $('#findhint').textContent = v === 'off' ? '' : 'Projecter finds them, lines them up with the speech, then starts the video (about a minute).';
+}
+document.querySelectorAll('#findsubs button').forEach(b => b.onclick = async () => {
+  S.find_subs = b.dataset.v; renderFind();
+  try { await api('/api/settings', {find_subs: b.dataset.v}); } catch (e) { toast(e.message, 'err'); }
+});
 let selected = (() => { try { return localStorage.getItem('dev'); } catch (e) { return null; } })();
 let polledAt = 0, devSig = '';
 let pending = null, pendingTimer = null;        // accumulated skip target (debounced)
@@ -3155,6 +4207,10 @@ async function poll() {
     const j = await api('/api/state' + (selected ? '?device=' + encodeURIComponent(selected) : ''));
     S = j; polledAt = performance.now();
     if (!selected && j.selected) selected = j.selected;
+    const al = j.alert;      // something Projecter wants to tell you (shown once)
+    if (al && al.id !== lastAlert) { if (lastAlert !== undefined) toast(al.msg, al.kind === 'err' ? 'err' : '', 9000); }
+    lastAlert = al ? al.id : null;
+    renderFind();
     render();
   } catch (e) {}
 }
@@ -3245,6 +4301,13 @@ function render() {
     if ($('#npimg').getAttribute('src') !== thumb) $('#npimg').src = thumb || 'data:,';
     $('#npttl').textContent = p.title;
   }
+  const pr = p.prep;
+  np.classList.toggle('prepping', !!pr);
+  $('#prep').hidden = !pr;
+  if (pr) {
+    renderPrep(pr);
+    if (pr.title) { $('#npttl').textContent = pr.title; if (pr.thumb && $('#npimg').getAttribute('src') !== pr.thumb) $('#npimg').src = pr.thumb; }
+  } else $('#prepskip').textContent = 'Skip, just play';
   $('#nplive').hidden = !p.live;
   const st = state();
   np.classList.toggle('loading', !!p.busy || st === 'loading');
@@ -3269,56 +4332,98 @@ let subStyle = {...SUB_DEFAULT}, styleTimer = null, styleTouched = 0, lastNotice
 let syncSeen = '';
 
 function renderSync(p) {
-  const sy = p.sync, run = !!sy && sy.state === 'running', btn = $('#syncbtn');
-  btn.disabled = run || p.sub < 0;
-  btn.textContent = run ? `Listening… ${Math.round((sy.progress || 0) * 100)}%` : 'Auto-sync';
-  $('#sync').classList.toggle('err', !!sy && sy.state === 'error');
+  const sy = p.sync, run = !!sy && sy.state === 'running', pct = Math.round(((sy && sy.progress) || 0) * 100);
+  $('#syncbtn').disabled = run || p.sub < 0;
+  $('#synctxt').textContent = run ? `Listening… ${pct}%` : sy && sy.state === 'done' ? 'Sync again' : 'Auto-sync';
+  const box = $('#sync');
+  box.classList.toggle('run', run);
+  box.classList.toggle('err', !!sy && sy.state === 'error');
+  box.classList.toggle('warn', !!sy && sy.state === 'done' && !!sy.warn);
+  box.classList.toggle('ok', !!sy && sy.state === 'done' && !sy.warn);
   $('#syncmsg').textContent = sy ? sy.msg
-    : p.sub < 0 ? 'Turn on a track, then line it up with the speech.'
-    : 'Subtitles early or late? Auto-sync lines them up with what’s being said.';
+    : p.sub < 0 ? 'Turn on a track, and Projecter can line it up with the speech.'
+    : 'Early or late? Projecter listens to the movie and lines them up with what’s being said.';
   $('#syncbar').hidden = !run;
-  $('#syncfill').style.width = run ? Math.round((sy.progress || 0) * 100) + '%' : '0';
+  $('#syncfill').style.width = run ? pct + '%' : '0';
+  $('#cchint').textContent = p.live_subs ? 'Changes show on the TV right away.'
+    : 'The TV follows a moment after you let go (its subtitles are drawn into the picture).';
   const sig = sy ? sy.state + sy.msg : '';
   if (sy && sy.state !== 'running' && syncSeen && sig !== syncSeen) {
-    toast(sy.msg, sy.state === 'error' ? 'err' : '');
-    if (sy.state === 'done') styleTouched = 0;   // follow the TV: the timing slider went back to 0
+    toast(sy.msg, sy.state === 'error' ? 'err' : '', 7000);
+    if (sy.state === 'done') styleTouched = 0;   // follow the TV: the timing went back to 0
   }
   syncSeen = sig || syncSeen;
 }
 $('#syncbtn').onclick = () => { syncSeen = 'started'; control('subs_sync'); };
+
+// English / Français: one click finds the subtitles, lines them up and shows them
+let findSeen = '';
+function renderLangs(p) {
+  const f = p.find, run = !!f && f.state === 'running', pk = p.pick, busy = run ? Math.round((f.progress || 0) * 100) : 0;
+  const el = $('#find'), again = $('#again');
+  el.hidden = !f && !pk;
+  el.classList.toggle('err', !!f && f.state === 'error');
+  $('#findmsg').textContent = run ? `${f.msg} ${busy}%` : f && f.state === 'error' ? f.msg
+    : pk ? (pk.of > 1 ? `Version ${pk.nth} of ${pk.of}, best match first.` : 'The best match for this video.') : '';
+  again.hidden = run || !pk || pk.of < 2;
+  $('#findbar').hidden = !run;
+  $('#findfill').style.width = busy + '%';
+  const sig = f ? f.state + f.lang + f.msg : '';
+  if (f && !run && findSeen && sig !== findSeen) { toast(f.msg, f.state === 'error' ? 'err' : '', 6000); styleTouched = 0; }
+  findSeen = run ? 'running' : sig;
+}
+$('#again').onclick = () => { const p = P(); if (p && p.pick) control('subs_find', {lang: p.pick.lang, another: true}); };
 
 function renderSubs(p) {
   const ok = p && p.subs_ok && !p.busy, list = (p && p.subtitles) || [], bar = $('#subbar');
   bar.disabled = !(p && p.subs_ok);
   bar.classList.toggle('on', !!ok && p.sub >= 0);
   $('#subtxt').textContent = !(p && p.subs_ok) ? 'Subtitles aren’t available for this video'
-    : p.sub >= 0 ? `Subtitles: ${list[p.sub]}`
-    : list.length ? `Subtitles: Off · ${list.length} found on the page` : 'Subtitles: Off · add your own .srt';
+    : p.sub >= 0 ? `Subtitles: ${list[p.sub]}` + (p.sync && p.sync.state === 'running' ? ` · syncing ${Math.round((p.sync.progress || 0) * 100)}%` : '')
+    : list.length ? `Subtitles: Off · ${list.length} found on the page` : 'Subtitles: Off · find some or add your own';
   $('#chev').textContent = $('#ccp').hidden ? '▾' : '▴';
   if (!(p && p.subs_ok)) { $('#ccp').hidden = true; return; }
-  renderSync(p);
+  renderSync(p); renderLangs(p);
   // follow the TV's actual style, unless you've just moved a slider here
   if (p.sub_style && Date.now() - styleTouched > 15000 && JSON.stringify(p.sub_style) !== JSON.stringify(subStyle)) {
     subStyle = {...SUB_DEFAULT, ...p.sub_style}; syncSliders();
   }
-  const tr = $('#tracks'), sig = JSON.stringify([list, p.sub]);
+  const tr = $('#tracks'), missing = (p.finds || []).filter(f => f.index < 0), finding = p.find && p.find.state === 'running' ? p.find.lang : '',
+    sig = JSON.stringify([list, p.sub, missing, finding]);
   if (tr.dataset.sig === sig) return;
   tr.dataset.sig = sig;
   tr.innerHTML = [['Off', -1], ...list.map((l, i) => [l, i])]
-    .map(([l, i]) => `<button class="trk ${p.sub === i ? 'sel' : ''}" data-i="${i}">${esc(l)}</button>`).join('');
-  tr.querySelectorAll('.trk').forEach(b => b.onclick = () => { if (+b.dataset.i !== p.sub) control('subs', +b.dataset.i); });
+    .map(([l, i]) => `<button class="trk ${p.sub === i ? 'sel' : ''}" data-i="${i}">${esc(l)}</button>`).join('')
+    + missing.map(f => `<button class="trk get ${finding === f.lang ? 'now' : ''}" data-lang="${f.lang}" title="Projecter finds subtitles for this movie, picks the ones that match what is said, and lines them up">${finding === f.lang ? 'Finding' : 'Find'} ${esc(f.name)}${finding === f.lang ? '…' : ''}</button>`).join('');
+  tr.querySelectorAll('.trk.get').forEach(b => b.onclick = () => { findSeen = 'running'; control('subs_find', {lang: b.dataset.lang}); });
+  tr.querySelectorAll('.trk[data-i]').forEach(b => b.onclick = () => { if (+b.dataset.i !== p.sub) control('subs', +b.dataset.i); });
 }
 
 function syncSliders() {
-  document.querySelectorAll('.sl input').forEach(i => { i.value = subStyle[i.dataset.k]; });
+  document.querySelectorAll('.sl input').forEach(i => { i.value = subStyle[i.dataset.k]; fillSlider(i); });
   preview();
 }
+function fillSlider(i) { i.style.setProperty('--p', ((i.value - i.min) / (i.max - i.min) * 100) + '%'); }
+// send the look/timing to the TV: at once when it draws subtitles itself, else after a pause
+// (burned-in subtitles: several quick adjustments = one change on the TV)
+function sendStyle(soon) {
+  styleTouched = Date.now();
+  clearTimeout(styleTimer);
+  const d = dev();
+  if (soon || (d && d.live_subs)) return control('subs_style', {...subStyle});
+  styleTimer = setTimeout(() => control('subs_style', {...subStyle}), 700);
+}
+document.querySelectorAll('#tnudge button').forEach(b => b.onclick = () => {
+  subStyle.delay = Math.max(-15, Math.min(15, Math.round((subStyle.delay + parseFloat(b.dataset.n)) * 10) / 10));
+  syncSliders(); sendStyle();
+});
 function preview() {
   const v = k => document.querySelector(`[data-v="${k}"]`);
   v('size').textContent = subStyle.size;
   v('bg').textContent = subStyle.bg + '%';
   v('pos').textContent = subStyle.pos <= 2 ? 'Bottom' : subStyle.pos >= 95 ? 'Top' : subStyle.pos + '%';
   v('delay').textContent = (subStyle.delay > 0 ? '+' : '') + Number(subStyle.delay).toFixed(1) + 's';
+  $('#delayhint').textContent = subStyle.delay > 0 ? 'later' : subStyle.delay < 0 ? 'earlier' : 'as in the file';
   const H = $('#prev').clientHeight || 200, cap = $('#prevcap');
   cap.style.fontSize = (subStyle.size / 288 * H) + 'px';           // same maths as the TV (288-line canvas)
   cap.style.bottom = ((8 + subStyle.pos / 100 * 230) / 288 * H) + 'px';
@@ -3328,7 +4433,7 @@ function preview() {
 }
 document.querySelectorAll('.sl input').forEach(i => {
   i.addEventListener('input', () => {
-    subStyle[i.dataset.k] = parseFloat(i.value); styleTouched = Date.now(); preview();
+    subStyle[i.dataset.k] = parseFloat(i.value); styleTouched = Date.now(); fillSlider(i); preview();
     // Projecter's Roku channel draws subtitles itself: send while dragging (~8 updates a second)
     const d = dev();
     if (d && d.live_subs) {
@@ -3346,7 +4451,7 @@ document.querySelectorAll('.sl input').forEach(i => {
     styleTimer = setTimeout(() => control('subs_style', subStyle), 700);
   });
 });
-$('#subreset').onclick = () => { subStyle = {...SUB_DEFAULT}; styleTouched = Date.now(); syncSliders(); control('subs_style', subStyle); };
+$('#subreset').onclick = () => { subStyle = {...SUB_DEFAULT, delay: subStyle.delay}; syncSliders(); sendStyle(true); };
 $('#subbar').onclick = () => { const c = $('#ccp'); c.hidden = !c.hidden; $('#chev').textContent = c.hidden ? '▾' : '▴'; if (!c.hidden) syncSliders(); };
 
 async function addSubFile(file) {
@@ -3450,8 +4555,8 @@ async function cast(url, meta = {}, card) {
   S.player = {title: meta.title || 'Loading…', thumb: meta.thumb || '', busy: 'Finding the video…', position: 0, duration: meta.duration || 0, site: ''};
   seekTarget = null; pending = null; render();
   try {
-    await api('/api/cast', {url, device:d.id});
-    toast(`Playing on ${d.name}`, 'ok', 2200);
+    const r = await api('/api/cast', {url, device:d.id});
+    if (!r.preparing) toast(`Playing on ${d.name}`, 'ok', 2200);
   } catch (e) { toast(e.message, 'err', 7000); }
   finally { if (card) card.classList.remove('sending'); poll(); }
 }

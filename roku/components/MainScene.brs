@@ -34,8 +34,11 @@ sub onPosition()
     p = m.video.position
     if m.playing
         guess = m.anchor + m.clock.TotalMilliseconds() / 1000.0
-        ' a report a little behind the clock is just late: don't step back for it
-        if p <= guess and guess - p < 0.3 then return
+        d = p - guess
+        ' Close to what the clock says: the report is a bit early or late, as they all are.
+        ' Lean towards it gently, so the jitter averages out and a hiccup in the video is
+        ' followed within a second or two. Far off (a skip): jump there.
+        if d > -0.4 and d < 0.4 then p = guess + d * 0.15
     end if
     m.anchor = p
     m.clock.Mark()
@@ -222,8 +225,12 @@ function lineGroup(text as string) as object
     if m.cacheKeys.Count() > 8
         old = m.cacheKeys.Shift()
         og = m.cache[old]
-        m.cache.Delete(old)
-        if og <> invalid and (m.current = invalid or not og.isSameNode(m.current)) then m.subs.removeChild(og)
+        if og <> invalid and m.current <> invalid and og.isSameNode(m.current)
+            m.cacheKeys.Push(old)   ' on screen right now: keep it, drop it another time
+        else
+            m.cache.Delete(old)
+            if og <> invalid then m.subs.removeChild(og)
+        end if
     end if
     return g
 end function

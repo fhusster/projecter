@@ -314,11 +314,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.mediaType === 'video' && info.srcUrl) opts.srcUrl = info.srcUrl;
   else if (info.linkUrl) opts.pageUrl = info.linkUrl;
   toast(tab.id, 'Sending to your TV…', true);
-  try { const r = await cast(tab.id, device, opts); toast(tab.id, `Playing on ${r.device}`, true); }
+  try { const r = await cast(tab.id, device, opts); toast(tab.id, r.preparing ? `Getting subtitles ready, then playing on ${r.device}` : `Playing on ${r.device}`, true); }
   catch (e) { toast(tab.id, e.message, false); }
 });
 
-chrome.runtime.onInstalled.addListener(() => { menuSig = ''; refreshMenus([]); getState(); });
+// Pages that were already open keep a dead copy of content.js after an install, update or reload:
+// give them a working one, so nobody has to refresh their tabs.
+async function refreshOpenTabs() {
+  for (const tab of await chrome.tabs.query({url: ['http://*/*', 'https://*/*']})) {
+    if (tab.discarded) continue;
+    chrome.scripting.executeScript({target: {tabId: tab.id, allFrames: true}, files: ['content.js']}).catch(() => {});
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => { menuSig = ''; refreshMenus([]); getState(); refreshOpenTabs(); });
 chrome.runtime.onStartup.addListener(() => getState());
 
 // ------------------------------------------------------------------ messages from popup / page

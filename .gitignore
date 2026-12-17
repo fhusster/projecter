@@ -12,3 +12,9 @@ native/com.projecter.launcher.json
 
 # Never publish private keys
 *.pem
+
+# Test downloads (tests/sync_test.py)
+tests/.cache/
+
+# Subtitles Projecter found and synced (kept so the same movie is instant next time)
+found_subtitles/

@@ -50,6 +50,7 @@ Projecter is a small app that runs on your Windows laptop and streams video to t
 
 **Subtitles**
 - Picks up the subtitles the website's player is showing (and lists the other tracks it finds).
+- **Finds English or French subtitles** for movies and episodes, picks the file that matches what's said, and syncs it.
 - Drop your own `.srt` / `.vtt` file onto the remote or the web app.
 - Sliders for **size, background opacity, position and timing**, with a live preview.
 
@@ -177,10 +178,30 @@ automatically once it's installed.
 
 Open the **Subtitles** bar under the controls (web app, popup, or remote window):
 
-- **Tracks** — *Off*, the subtitles found on the page, and any you've added.
+- **Find English / Find French** — one click while the video plays: Projecter finds the subtitles, picks the file that matches what's said, lines it up and shows it. The second language takes seconds. **Not right? Try another** moves on to the next best file (when there is a different one), and your choice is remembered for that movie.
+- **Tracks** — *Off*, the subtitles found on the page, and any you've added. Whichever you pick is lined up with the speech by itself.
 - **Your own file** — drop an `.srt` / `.vtt` (or `.ass`) onto the remote window or anywhere on the web app, or click *choose one*.
-- **Look & timing** — **Size**, **Background** opacity, **Position** (bottom → top) and **Timing** (−15 s … +15 s). The preview updates as you drag; the TV updates when you let go (a quick reload from where you are). Your look is remembered.
-- **Auto-sync** — subtitles early or late? Click **Auto-sync** and Projecter listens to the movie, finds where people are talking, and lines the subtitles up with it (typically to within a few hundredths of a second). It fixes any shift (up to 3 minutes either way) and the slow drift of subtitles made for a different frame rate (25 vs 23.976 fps). The result is added as a new track, *"… · synced"*, and the Timing slider goes back to 0 (you can still fine-tune it). It takes a few seconds when the video is already on the laptop and up to a minute or two straight from the internet, since it listens to a few short stretches spread over the movie. If the subtitles don't match the speech at all (wrong movie), it says so and changes nothing.
+- **Timing** — **Auto-sync** (below), **−0.5 s / −0.1 s / +0.1 s / +0.5 s** buttons for a quick nudge, and a slider (−15 s … +15 s).
+- **Look** — **Size**, **Background** opacity and **Position** (bottom → top). The preview updates as you drag. On Projecter's Roku channel the TV follows instantly; otherwise a moment after you let go. Your look is remembered.
+- **Auto-sync** — subtitles early or late? Projecter listens to the movie, finds where people are talking, and lines the subtitles up with it (typically to within a few hundredths of a second). It runs **by itself when you pick a track or add your own file**, and again whenever you click **Auto-sync**. Subtitles that are right already are left alone. It fixes any shift (up to 3 minutes either way) and the slow drift of subtitles made for a different frame rate (25 vs 23.976 fps). The result is added as a new track, *"… · synced"*, and the manual timing goes back to 0 (you can still nudge it).
+  - It listens to a few short stretches spread over the movie: a few seconds when the video is already on the laptop, up to a minute or two straight from the internet. You can start it anywhere in the movie.
+  - Sound-effect lines (`[door slams]`, `♪ … ♪`) are ignored while matching; a stretch that fails to download is retried, then skipped.
+  - The answer is only used when it's confirmed: if the subtitles don't match the speech (wrong movie) it says so and changes nothing, and if only part of the movie fits (a different cut) it tells you.
+  - `python tests/sync_test.py` checks all of this against a movie with known-correct subtitles.
+
+### Finding subtitles by itself
+
+Turn on **Find subtitles for movies & shows** (web app, under the search bar; or the extension popup) and pick **English** or **Français**. From then on, when you project a movie or an episode that has no subtitles of its own, Projecter:
+
+1. **Recognises what it is** from the page or video title (`Watch Inception (2010) Full Movie…`, `Breaking Bad S01E01`, `The.Matrix.1999.1080p…`).
+2. **Looks for subtitles** in your language — no account or key needed (movies: YIFY Subtitles; episodes: Gestdown; OpenSubtitles for both, so one site being down or lacking a film isn't the end of it). Files that only cover part of the video are passed over.
+3. **Lines them up with the speech** (auto-sync, above): up to 16 files are tried, and those that don't fit this video are dropped.
+4. **Checks the words.** Many subtitle files are shortened versions of the dialogue. Projecter runs about 7 minutes of the movie through speech recognition ([faster-whisper](https://github.com/SYSTRAN/faster-whisper), on your computer: nothing is uploaded) and keeps the file closest to what is actually said. For subtitles in another language than the one spoken, where words can't be compared, it checks that lines are on screen when people talk and prefers the more complete file. Adverts, sound descriptions and speaker names are removed.
+5. **Starts the video** with the subtitles on.
+
+While that happens (about a minute; the app and the remote show each step and a progress bar) you can press **Skip, just play**. If no subtitles are found or none match, the video plays without them and you're told why. Found subtitles are kept in `found_subtitles/`, so the same movie starts right away next time. The first time ever, the speech recognition model is downloaded (about 150 MB); without it, files are judged by their timing only.
+
+It only kicks in for videos of 15 minutes or more that aren't live or on YouTube, and it steps aside when the page has subtitles in your language or you've turned the page's own subtitles on.
 
 Where page subtitles come from:
 - `<track>` files on the video element, and tracks the player adds itself (including its "add subtitles" feature) — the one it's **showing** is used.
@@ -258,7 +279,7 @@ projecter/
 | `GET /api/state?device=<id>` | TVs and what the selected one is playing |
 | `GET /api/search?q=<text>` | YouTube search |
 | `POST /api/cast` | `{device, url, start?, candidates?, subtitles?, sub_style?}` |
-| `POST /api/control` | `{device, action, value?}` — `play`, `pause`, `toggle`, `seek`, `stop`, `vol_up`, `vol_down`, `mute`, `subs`, `subs_add`, `subs_style` |
+| `POST /api/control` | `{device, action, value?}` — `play`, `pause`, `toggle`, `seek`, `stop`, `vol_up`, `vol_down`, `mute`, `subs`, `subs_add`, `subs_style`, `subs_sync`, `subs_find` |
 | `POST /api/device` | rename a TV, choose the Roku YouTube-app option, select a TV |
 | `POST /api/scan` | look for TVs again |
 

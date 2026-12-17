@@ -1,7 +1,12 @@
 // Projecter: a "Project" button that appears over video players, plus small notifications.
 (() => {
-  if (window.__projecter) return;
-  window.__projecter = true;
+  // After the extension is updated or reloaded, the copy already in an open page is cut off from
+  // it. The new copy (see background.js) tells that one to clean up, then takes its place.
+  const alive = () => { try { return !!chrome.runtime.id; } catch (e) { return false; } };
+  document.dispatchEvent(new CustomEvent('projecter:replaced'));
+  if (typeof window.__projecter === 'function' && window.__projecter()) return;
+  window.__projecter = alive;
+  const life = new AbortController(), signal = life.signal;
   if (/^https?:\/\/(localhost|127\.0\.0\.1):8765/.test(location.href)) return;
 
   let enabled = true;
@@ -55,7 +60,13 @@
     const parent = document.fullscreenElement || document.documentElement;
     if (host.parentNode !== parent) parent.appendChild(host);
   }
-  document.addEventListener('fullscreenchange', mount);
+  document.addEventListener('fullscreenchange', mount, {signal});
+  document.addEventListener('projecter:replaced', () => {
+    if (alive()) return;
+    life.abort();
+    clearTimeout(hideTimer);
+    host.remove();
+  }, {signal});
 
   // ---------------------------------------------------------------- tracking the video under the mouse
   let current = null, hideTimer = null, menuOpen = false;
@@ -108,13 +119,13 @@
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
-      if (!enabled) return;
+      if (!enabled || signal.aborted) return;
       const hit = videoAt(e.clientX, e.clientY);
       if (hit) show(hit.v);
     });
-  }, {passive: true, capture: true});
-  window.addEventListener('scroll', place, {passive: true, capture: true});
-  window.addEventListener('resize', place, {passive: true});
+  }, {passive: true, capture: true, signal});
+  window.addEventListener('scroll', place, {passive: true, capture: true, signal});
+  window.addEventListener('resize', place, {passive: true, signal});
 
   const btn = $('btn');
   btn.addEventListener('mouseenter', () => clearTimeout(hideTimer));
@@ -126,7 +137,12 @@
   for (const ev of ['mousedown', 'pointerdown', 'dblclick']) btn.addEventListener(ev, e => e.stopPropagation());
 
   // ---------------------------------------------------------------- the TV menu
-  const send = msg => chrome.runtime.sendMessage(msg).then(r => { if (!r || !r.ok) throw new Error(r ? r.error : 'No reply'); return r; });
+  const send = async msg => {
+    if (!alive()) throw new Error('Projecter was just updated. Refresh this page, then try again.');
+    const r = await chrome.runtime.sendMessage(msg);
+    if (!r || !r.ok) throw new Error(r ? r.error : 'No reply');
+    return r;
+  };
 
   async function openMenu() {
     menuOpen = true;
@@ -159,7 +175,7 @@
   }
 
   function closeMenu() { menuOpen = false; $('menu').classList.remove('show'); }
-  document.addEventListener('mousedown', e => { if (menuOpen && !e.composedPath().includes(host)) { closeMenu(); hide(); } }, true);
+  document.addEventListener('mousedown', e => { if (menuOpen && !e.composedPath().includes(host)) { closeMenu(); hide(); } }, {capture: true, signal});
 
   async function castTo(device, name) {
     closeMenu();
@@ -171,7 +187,7 @@
     try {
       const r = await send({type: 'cast', device, video});
       t.remove();
-      toast(`Playing on ${r.device}`, true);
+      toast(r.preparing ? `Getting subtitles ready, then playing on ${r.device}` : `Playing on ${r.device}`, true);
     } catch (e) {
       t.remove();
       toast(e.message, false, 8000);

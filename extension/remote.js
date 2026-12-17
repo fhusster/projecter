@@ -32,6 +32,12 @@ function mountRemote(root, opts = {}) {
           <div class="rm-title"></div><div class="rm-sub"></div></div>
         ${opts.popout ? `<button class="rm-pop" title="Open the remote in its own window">${RM_ICON.popout}</button>` : ''}
       </div>
+      <div class="rm-prep" hidden>
+        <div class="rm-prep-h"><span class="rm-prep-t"></span><button class="rm-prep-skip" title="Don't wait for subtitles: start the video now">Skip</button></div>
+        <ol class="rm-steps"></ol>
+        <div class="rm-prepbar"><i></i></div>
+        <div class="rm-prep-f"><span class="rm-prep-d"></span><span class="rm-prep-pct"></span></div>
+      </div>
       <div class="rm-track"><div class="rm-rail"></div><div class="rm-buf"></div><div class="rm-fill"></div><div class="rm-knob"></div><div class="rm-tip"></div></div>
       <div class="rm-times"><span class="rm-pos">0:00</span><span class="rm-dur"></span></div>
       <div class="rm-ctrls">
@@ -53,24 +59,52 @@ function mountRemote(root, opts = {}) {
       </button>
       <div class="rm-msg" hidden></div>
       <div class="rm-ccp" hidden>
-        <div class="rm-cch">Subtitles</div>
+        <div class="rm-cch">Track</div>
         <div class="rm-tracks"></div>
+        <div class="rm-find" hidden><span class="rm-findmsg"></span><button class="rm-again" title="Wording or timing not right? Use the next best subtitle file">Not right? Try another</button></div>
+        <div class="rm-syncbar rm-findbar" hidden><i class="rm-findfill"></i></div>
         <label class="rm-drop">
           <input type="file" accept=".srt,.vtt,.ass,.ssa,.sub,.txt" hidden>
           <span class="rm-drop-t">Drop an .srt file here or <u>choose one</u></span>
         </label>
+        <div class="rm-cch rm-cch2">Timing</div>
+        <div class="rm-timing">
+          <div class="rm-sync"><button class="rm-syncbtn" title="Listens to the movie and lines the subtitles up with what's being said"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 4v5h-5"/></svg><span class="rm-synctxt">Auto-sync</span></button><span class="rm-syncmsg"></span></div>
+          <div class="rm-syncbar rm-sbar" hidden><i></i></div>
+          <div class="rm-tn" title="Move the subtitles earlier or later by hand">
+            <button data-n="-0.5">−0.5s</button><button data-n="-0.1">−0.1s</button>
+            <b><span data-v="delay"></span><small class="rm-delayhint"></small></b>
+            <button data-n="0.1">+0.1s</button><button data-n="0.5">+0.5s</button>
+          </div>
+          <div class="rm-sl rm-slt"><span>Earlier</span><input type="range" data-k="delay" min="-15" max="15" step="0.1"><span>Later</span></div>
+        </div>
+        <div class="rm-cch rm-cch2">Look</div>
         <div class="rm-prev"><div class="rm-prev-img"></div><span class="rm-prev-cap">This is how your subtitles will look</span></div>
         <div class="rm-sl"><span>Size</span><input type="range" data-k="size" min="12" max="40" step="1"><b data-v="size"></b></div>
         <div class="rm-sl"><span>Background</span><input type="range" data-k="bg" min="0" max="100" step="5"><b data-v="bg"></b></div>
         <div class="rm-sl"><span>Position</span><input type="range" data-k="pos" min="0" max="100" step="1"><b data-v="pos"></b></div>
-        <div class="rm-sl"><span>Timing</span><input type="range" data-k="delay" min="-15" max="15" step="0.1"><b data-v="delay"></b></div>
-        <div class="rm-sync"><button class="rm-syncbtn" title="Listens to the movie and lines the subtitles up with what's being said">Auto-sync</button><span class="rm-syncmsg"></span></div>
-        <div class="rm-cc-foot"><button class="rm-reset">Reset look</button><span class="rm-cc-hint">The TV updates when you let go (a quick reload).</span></div>
+        <div class="rm-cc-foot"><button class="rm-reset">Reset look</button><span class="rm-cc-hint"></span></div>
       </div>
     </div>`;
   const q = s => root.querySelector(s);
 
-  let devices = [], sel = null, player = null, polledAt = 0, up = true;
+  let devices = [], sel = null, player = null, polledAt = 0, up = true, lastAlert;
+  const PREP_STEPS = l => ['Finding the video', 'Recognising what it is', `Looking for ${l} subtitles`, 'Lining them up with the speech', 'Starting on the TV'];
+  const PREP_AT = [0, .04, .1, .16, .96, 1];     // how far along the bar each step starts
+  function renderPrep(pr) {
+    const step = pr.step || 0;
+    q('.rm-prep-t').textContent = `Getting ${pr.lang || ''} subtitles ready`;
+    const ol = q('.rm-steps'), sig = step + '|' + (pr.found || '') + '|' + pr.lang;
+    if (ol.dataset.sig !== sig) {
+      ol.dataset.sig = sig;
+      ol.innerHTML = PREP_STEPS(pr.lang || '').map((l, i) => `<li class="${i < step ? 'done' : i === step ? 'now' : ''}"><i>${i < step ? '✓' : ''}</i><span>${esc(l)}`
+        + (i === 1 && pr.found && step > 1 ? ` <small>· ${esc(pr.found)}</small>` : '') + '</span></li>').join('');
+    }
+    const pct = Math.round((PREP_AT[step] + (pr.progress || 0) * (PREP_AT[step + 1] - PREP_AT[step])) * 100);
+    q('.rm-prepbar i').style.width = pct + '%';
+    q('.rm-prep-pct').textContent = pct + '%';
+    q('.rm-prep-d').textContent = pr.detail || (step === 3 ? 'Listening to the video…' : '');
+  }
   let pending = null, pendingTimer = null, rawBase = 0;
   let seekTarget = null, seekUntil = 0, stateHold = null, stateUntil = 0, dragging = false, msgTimer = null;
 
@@ -81,11 +115,11 @@ function mountRemote(root, opts = {}) {
     if (j.error) throw new Error(j.error);
     return j;
   }
-  function message(text) {
+  function message(text, ms = 6000) {
     const m = q('.rm-msg');
     m.textContent = text; m.hidden = !text;
     clearTimeout(msgTimer);
-    if (text) msgTimer = setTimeout(() => { m.hidden = true; }, 6000);
+    if (text) msgTimer = setTimeout(() => { m.hidden = true; }, ms);
   }
 
   // ---------------------------------------------------------------- polling
@@ -102,6 +136,9 @@ function mountRemote(root, opts = {}) {
       if (next && next !== sel) { sel = next; return poll(); }
     }
     player = s.selected === sel ? s.player : null;
+    const al = s.selected === sel ? s.alert : null;     // something Projecter wants to tell you (shown once)
+    if (al && al.id !== lastAlert && lastAlert !== undefined) message(al.msg, 9000);
+    if (s.selected === sel) lastAlert = al ? al.id : null;
     polledAt = performance.now();
     render();
     opts.onState && opts.onState(s);
@@ -157,9 +194,16 @@ function mountRemote(root, opts = {}) {
       } else idle.textContent = 'Nothing is playing. Use “Project” on a video to send it to a TV.';
       return;
     }
-    const st = state();
+    const st = state(), pr = player.prep;
     root.classList.toggle('loading', !!player.busy || st === 'loading');
-    if (player.title) {
+    root.classList.toggle('prepping', !!pr);
+    q('.rm-prep').hidden = !pr;
+    if (pr) renderPrep(pr); else q('.rm-prep-skip').textContent = 'Skip';
+    if (pr && pr.title) {
+      q('.rm-title').textContent = pr.title;
+      const img = q('.rm-art img');
+      if (pr.thumb && img.dataset.src !== pr.thumb) { img.dataset.src = pr.thumb; img.classList.remove('none'); img.src = pr.thumb; }
+    } else if (player.title) {
       const img = q('.rm-art img');
       if (img.dataset.src !== (player.thumb || '')) {
         img.dataset.src = player.thumb || '';
@@ -171,7 +215,7 @@ function mountRemote(root, opts = {}) {
     }
     q('.rm-live').hidden = !player.live;
     q('.rm-dev').textContent = 'On ' + (dev ? dev.name : 'TV');
-    q('.rm-chip').textContent = player.busy || ({playing: 'Playing', paused: 'Paused', loading: 'Loading…', stopped: 'Stopped', ended: 'Finished', unknown: 'Not responding'}[st] || st);
+    q('.rm-chip').textContent = (pr ? 'Preparing' : player.busy) || ({playing: 'Playing', paused: 'Paused', loading: 'Loading…', stopped: 'Stopped', ended: 'Finished', unknown: 'Not responding'}[st] || st);
     q('.rm-sub').textContent = player.error || [player.site, player.quality, player.remote ? 'TV remote works too' : ''].filter(Boolean).join(' · ');
     q('.rm-pp').innerHTML = st === 'playing' || st === 'loading' ? RM_ICON.pause : RM_ICON.play;
     const canSeek = !!player.can_seek && !player.busy;
@@ -189,28 +233,49 @@ function mountRemote(root, opts = {}) {
   let subStyle = Object.assign({}, SUB_DEFAULT), lastNotice = '', styleTimer = null, styleTouched = 0, liveTimer = null, liveSent = 0;
   chrome.storage.sync.get('subStyle').then(s => { subStyle = Object.assign({}, SUB_DEFAULT, s.subStyle || {}); syncSliders(); });
 
+  // English / Français: one click finds the subtitles, lines them up and shows them
+  let findSeen = '';
+  function renderLangs(p) {
+    const f = p.find, run = !!f && f.state === 'running', pk = p.pick, busy = run ? Math.round((f.progress || 0) * 100) : 0;
+    const el = q('.rm-find'), again = q('.rm-again');
+    el.hidden = !f && !pk;
+    el.classList.toggle('err', !!f && f.state === 'error');
+    q('.rm-findmsg').textContent = run ? `${f.msg} ${busy}%` : f && f.state === 'error' ? f.msg
+      : pk ? (pk.of > 1 ? `Version ${pk.nth} of ${pk.of}, best match first.` : 'The best match for this video.') : '';
+    again.hidden = run || !pk || pk.of < 2;
+    q('.rm-findbar').hidden = !run;
+    q('.rm-findfill').style.width = busy + '%';
+    const sig = f ? f.state + f.lang + f.msg : '';
+    if (f && !run && findSeen && sig !== findSeen) { message(f.msg); if (f.state === 'done') { subStyle.delay = 0; styleTouched = 0; syncSliders(); chrome.storage.sync.set({subStyle}); } }
+    findSeen = run ? 'running' : sig;
+  }
+  q('.rm-again').onclick = () => { if (player && player.pick) control('subs_find', {lang: player.pick.lang, another: true}); };
+
   function renderSubs() {
     const ok = player && player.subs_ok;
     const bar = q('.rm-subbar'), list = (player && player.subtitles) || [];
     bar.disabled = !ok;
     bar.classList.toggle('on', !!ok && player.sub >= 0);
     q('.rm-subtxt').textContent = !ok ? 'Subtitles aren’t available for this video'
-      : player.sub >= 0 ? `Subtitles: ${list[player.sub]}`
-      : list.length ? `Subtitles: Off · ${list.length} found on the page` : 'Subtitles: Off · add your own .srt';
+      : player.sub >= 0 ? `Subtitles: ${list[player.sub]}` + (player.sync && player.sync.state === 'running' ? ` · syncing ${Math.round((player.sync.progress || 0) * 100)}%` : '')
+      : list.length ? `Subtitles: Off · ${list.length} found on the page` : 'Subtitles: Off · find some or add your own';
     q('.rm-chev').textContent = q('.rm-ccp').hidden ? '▾' : '▴';
     if (!ok) { q('.rm-ccp').hidden = true; return; }
-    renderSync();
+    renderSync(); renderLangs(player);
     // follow the style the TV is actually using (it may have been changed on the web page)
     if (player.sub_style && Date.now() - styleTouched > 15000 && JSON.stringify(player.sub_style) !== JSON.stringify(subStyle)) {
       subStyle = Object.assign({}, SUB_DEFAULT, player.sub_style); syncSliders();
     }
     const tr = q('.rm-tracks');
-    const sig = JSON.stringify([player.subtitles, player.sub]);
+    const missing = (player.finds || []).filter(f => f.index < 0), finding = player.find && player.find.state === 'running' ? player.find.lang : '';
+    const sig = JSON.stringify([player.subtitles, player.sub, missing, finding]);
     if (tr.dataset.sig === sig) return;
     tr.dataset.sig = sig;
     const items = [['Off', -1]].concat((player.subtitles || []).map((l, i) => [l, i]));
-    tr.innerHTML = items.map(([l, i]) => `<button class="rm-trk ${player.sub === i ? 'sel' : ''}" data-i="${i}">${esc(l)}</button>`).join('');
-    tr.querySelectorAll('.rm-trk').forEach(b => b.onclick = () => {
+    tr.innerHTML = items.map(([l, i]) => `<button class="rm-trk ${player.sub === i ? 'sel' : ''}" data-i="${i}">${esc(l)}</button>`).join('')
+      + missing.map(f => `<button class="rm-trk get ${finding === f.lang ? 'now' : ''}" data-lang="${f.lang}" title="Projecter finds subtitles for this movie, picks the ones that match what is said, and lines them up">${finding === f.lang ? 'Finding' : 'Find'} ${esc(f.name)}${finding === f.lang ? '…' : ''}</button>`).join('');
+    tr.querySelectorAll('.rm-trk.get').forEach(b => b.onclick = () => { findSeen = 'running'; control('subs_find', {lang: b.dataset.lang}); });
+    tr.querySelectorAll('.rm-trk[data-i]').forEach(b => b.onclick = () => {
       if (+b.dataset.i === player.sub) return;
       control('subs', +b.dataset.i);
     });
@@ -219,16 +284,24 @@ function mountRemote(root, opts = {}) {
   // Auto-sync: Projecter listens to the movie and lines the subtitles up with the speech
   let syncSeen = '';
   function renderSync() {
-    const sy = player.sync, run = !!sy && sy.state === 'running', btn = q('.rm-syncbtn');
-    btn.disabled = run || player.sub < 0;
-    btn.textContent = run ? `Listening… ${Math.round((sy.progress || 0) * 100)}%` : 'Auto-sync';
-    q('.rm-sync').classList.toggle('err', !!sy && sy.state === 'error');
+    const sy = player.sync, run = !!sy && sy.state === 'running', pct = Math.round(((sy && sy.progress) || 0) * 100);
+    q('.rm-syncbtn').disabled = run || player.sub < 0;
+    q('.rm-synctxt').textContent = run ? `Listening… ${pct}%` : sy && sy.state === 'done' ? 'Sync again' : 'Auto-sync';
+    const box = q('.rm-sync');
+    box.classList.toggle('run', run);
+    box.classList.toggle('err', !!sy && sy.state === 'error');
+    box.classList.toggle('warn', !!sy && sy.state === 'done' && !!sy.warn);
+    box.classList.toggle('ok', !!sy && sy.state === 'done' && !sy.warn);
     q('.rm-syncmsg').textContent = sy ? sy.msg
-      : player.sub < 0 ? 'Turn on a track to line it up.' : 'Early or late? Line them up with the speech.';
+      : player.sub < 0 ? 'Turn on a track to line it up with the speech.'
+      : 'Early or late? Projecter listens to the movie and lines them up.';
+    q('.rm-sbar').hidden = !run;
+    q('.rm-sbar i').style.width = run ? pct + '%' : '0';
+    q('.rm-cc-hint').textContent = player.live_subs ? 'Changes show on the TV right away.' : 'The TV follows a moment after you let go.';
     const sig = sy ? sy.state + sy.msg : '';
     if (sy && sy.state !== 'running' && syncSeen && sig !== syncSeen) {
       message(sy.msg);
-      if (sy.state === 'done') {   // the timing is in the synced track now: the slider goes back to 0
+      if (sy.state === 'done') {   // the timing is in the synced track now: back to 0
         subStyle.delay = 0; styleTouched = 0; syncSliders(); chrome.storage.sync.set({subStyle});
       }
     }
@@ -237,15 +310,29 @@ function mountRemote(root, opts = {}) {
   q('.rm-syncbtn').onclick = () => { syncSeen = 'started'; control('subs_sync'); };
 
   function syncSliders() {
-    root.querySelectorAll('.rm-sl input').forEach(i => { i.value = subStyle[i.dataset.k]; });
+    root.querySelectorAll('.rm-sl input').forEach(i => { i.value = subStyle[i.dataset.k]; fillSlider(i); });
     preview();
   }
+  function fillSlider(i) { i.style.setProperty('--p', ((i.value - i.min) / (i.max - i.min) * 100) + '%'); }
+  // send the look/timing to the TV: at once when it draws subtitles itself, else after a pause
+  function sendStyle(soon) {
+    styleTouched = Date.now();
+    chrome.storage.sync.set({subStyle});
+    clearTimeout(styleTimer);
+    if (soon || (player && player.live_subs)) return control('subs_style', Object.assign({}, subStyle));
+    styleTimer = setTimeout(() => control('subs_style', Object.assign({}, subStyle)), 700);
+  }
+  root.querySelectorAll('.rm-tn button').forEach(b => b.onclick = () => {
+    subStyle.delay = Math.max(-15, Math.min(15, Math.round((subStyle.delay + parseFloat(b.dataset.n)) * 10) / 10));
+    syncSliders(); sendStyle();
+  });
   function preview() {
     const v = k => root.querySelector(`[data-v="${k}"]`);
     v('size').textContent = subStyle.size;
     v('bg').textContent = subStyle.bg + '%';
     v('pos').textContent = subStyle.pos <= 2 ? 'Bottom' : subStyle.pos >= 95 ? 'Top' : subStyle.pos + '%';
     v('delay').textContent = (subStyle.delay > 0 ? '+' : '') + Number(subStyle.delay).toFixed(1) + 's';
+    q('.rm-delayhint').textContent = subStyle.delay > 0 ? 'later' : subStyle.delay < 0 ? 'earlier' : 'as in the file';
     // same maths as the server: libass draws on a 288-line canvas
     const box = q('.rm-prev'), H = box.clientHeight || 120, cap = q('.rm-prev-cap');
     cap.style.fontSize = (subStyle.size / 288 * H) + 'px';
@@ -256,7 +343,7 @@ function mountRemote(root, opts = {}) {
   }
   root.querySelectorAll('.rm-sl input').forEach(i => {
     i.addEventListener('input', () => {
-      subStyle[i.dataset.k] = parseFloat(i.value); styleTouched = Date.now(); preview();
+      subStyle[i.dataset.k] = parseFloat(i.value); styleTouched = Date.now(); fillSlider(i); preview();
       // Projecter's Roku channel draws subtitles itself: send while dragging (~8 updates a second)
       if (player && player.live_subs) {
         clearTimeout(liveTimer);
@@ -273,8 +360,7 @@ function mountRemote(root, opts = {}) {
     });
   });
   q('.rm-reset').onclick = () => {
-    subStyle = Object.assign({}, SUB_DEFAULT); styleTouched = Date.now(); syncSliders();
-    chrome.storage.sync.set({subStyle}); control('subs_style', subStyle);
+    subStyle = Object.assign({}, SUB_DEFAULT, {delay: subStyle.delay}); syncSliders(); sendStyle(true);
   };
   q('.rm-subbar').onclick = () => {
     const p = q('.rm-ccp'); p.hidden = !p.hidden;
@@ -325,6 +411,8 @@ function mountRemote(root, opts = {}) {
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
+
+  q('.rm-prep-skip').onclick = () => { q('.rm-prep-skip').textContent = 'Skipping…'; control('skip_subs'); };
 
   // ---------------------------------------------------------------- actions
   async function control(action, value) {

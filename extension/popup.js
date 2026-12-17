@@ -71,7 +71,7 @@ async function castTo(d) {
   casting = d.id; showError(''); renderTVs();
   try {
     const r = await send({type: 'cast', tabId: tab.id, device: d.id, fromPopup: true});
-    showError(`Playing on ${r.device}`, true);
+    showError(r.preparing ? `Getting subtitles ready, then playing on ${r.device}` : `Playing on ${r.device}`, true);
     remote.select(d.id);   // the remote at the top now controls this TV
   } catch (e) { showError(e.message); }
   finally { casting = null; refresh(); }
@@ -104,6 +104,16 @@ chrome.storage.sync.get(DEFAULTS).then(s => {
     $(k).checked = s[k];
     $(k).onchange = () => chrome.storage.sync.set({[k]: $(k).checked});
   }
+});
+
+// Finding subtitles is Projecter's own setting (shared with the web app)
+const findButtons = [...document.querySelectorAll('#findSubs button')];
+const showFind = v => findButtons.forEach(b => b.classList.toggle('sel', b.dataset.v === (v || 'off')));
+fetch('http://localhost:8765/api/state').then(r => r.json()).then(s => showFind(s.find_subs)).catch(() => showFind('off'));
+findButtons.forEach(b => b.onclick = () => {
+  showFind(b.dataset.v);
+  fetch('http://localhost:8765/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({find_subs: b.dataset.v})}).catch(() => showError('Start Projecter first.'));
 });
 
 const remote = mountRemote($('remote'), {popout: true, hideWhenIdle: true, keys: true, inPopup: true});
